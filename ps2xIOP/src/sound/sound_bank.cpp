@@ -68,17 +68,37 @@ namespace ps2x::iop::sound
         const size_t loopBlocks = repeats ? blocks - loopBlock : 0u;
         length = static_cast<uint32_t>(blocks * kBlockSamples);
         loopLength = static_cast<uint32_t>(loopBlocks * kBlockSamples);
-        wrapAt = length + loopLength;
 
-        pcm.assign(kLead + wrapAt + kLead, 0);
+        // The decoder's two last samples carry over the loop's end into its start, so a pass through the loop sounds
+        // as the pass before it only once that state is the same at the start of both. The loop is decoded pass after
+        // pass until it is (or a limit), and the reader wraps inside the last one. Stopping at the second pass, as
+        // before, repeated a pass that the SPU2 plays once: a loop of one block without data after a note keeps the
+        // filter ringing for a few passes and is then silent, and the repeated second pass was a steady tone of
+        // 48000 / 28 Hz times the pitch (the victory tune after a battle, a high tone for half a second, 2026-12-19).
+        constexpr size_t kMaxPasses = 256u, kMaxExtraSamples = 1u << 16u;
+        pcm.assign(kLead + length, 0);
         AdpcmState state;
-        int16_t *out = pcm.data() + kLead;
-        for (size_t i = 0; i < blocks; ++i, out += kBlockSamples)
-            decodeBlock(adpcm.data() + i * kBlockBytes, out, state);
-        for (size_t i = 0; i < loopBlocks; ++i, out += kBlockSamples)
-            decodeBlock(adpcm.data() + (loopBlock + i) * kBlockBytes, out, state);
+        for (size_t i = 0; i < blocks; ++i)
+            decodeBlock(adpcm.data() + i * kBlockBytes, pcm.data() + kLead + i * kBlockSamples, state);
+        size_t passes = 0;
         if (loopLength != 0u)
-            std::copy_n(pcm.data() + kLead + length, kLead, out);
+        {
+            AdpcmState before;
+            do
+            {
+                before = state;
+                const size_t at = pcm.size();
+                pcm.resize(at + loopLength);
+                for (size_t i = 0; i < loopBlocks; ++i)
+                    decodeBlock(adpcm.data() + (loopBlock + i) * kBlockBytes, pcm.data() + at + i * kBlockSamples, state);
+                ++passes;
+            } while ((state.last != before.last || state.beforeLast != before.beforeLast) && passes < kMaxPasses &&
+                     (passes + 1u) * loopLength <= kMaxExtraSamples);
+        }
+        wrapAt = length + static_cast<uint32_t>(passes) * loopLength;
+        pcm.resize(kLead + wrapAt + kLead, 0);
+        if (loopLength != 0u)
+            std::copy_n(pcm.data() + kLead + wrapAt - loopLength, kLead, pcm.data() + kLead + wrapAt);
     }
 
     size_t Bank::sampleFileSize(std::span<const uint8_t> data)

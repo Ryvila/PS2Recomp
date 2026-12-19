@@ -211,6 +211,20 @@ Target *Renderer::resolveTarget(uint32_t fbp, uint32_t fbw, uint32_t psm, bool d
         const uint32_t delta = (fbp + kPages - t->fbp) % kPages;
         if (wantDelta != UINT32_MAX && delta != wantDelta)
             continue;
+        // [legendia] A buffer that starts in the middle of the target's rows: only when every page asked for lies
+        // to the right of that column in the target. A page left of it is one the buffer reaches by wrapping to the
+        // target's next row, which the target's image cannot show as one rectangle: the movie's 640-wide frame at
+        // page 0 was taken from a 640-wide target at page 449 (made for a texture over those pages, tall enough to
+        // wrap past the VRAM's end), three pages in, and lost its last three pages of every row (the movie after
+        // the first battle at a scale above 1, 2026-12-19).
+        const uint32_t col = delta % perRow;
+        if (col != 0u && wantDelta == UINT32_MAX)
+        {
+            bool fits = true;
+            forEachPage(touched, [&](uint32_t pg) { fits = fits && ((pg + kPages - t->fbp) % kPages) % perRow >= col; });
+            if (!fits)
+                continue;
+        }
         if (delta < (t->height / d.h) * perRow && delta < bestDelta)
         {
             bestDelta = delta;
@@ -257,8 +271,11 @@ Target *Renderer::resolveTarget(uint32_t fbp, uint32_t fbw, uint32_t psm, bool d
     for (size_t i = 0; i < targets.size();)
     {
         Target &o = *targets[i];
+        // (A target of this layout whose rows start at another column than the found one's holds the same pages
+        // at places the found one cannot share: as another layout.)
         if (&o != found && (targetPages(o) & touched & (o.gpuPages | o.loadedPages)).any() &&
-            (!(o.depth == depth && o.psm == psm && o.fbw == fbw) || wantDelta != UINT32_MAX))
+            (!(o.depth == depth && o.psm == psm && o.fbw == fbw) || wantDelta != UINT32_MAX ||
+             ((found->fbp + kPages - o.fbp) % kPages) % perRow != 0u))
         {
             // [legendia] The pages the other layout holds that this target's image covers: copied over at the
             // image's scale (carryPages) rather than reloaded from the VRAM at the GS's resolution.
