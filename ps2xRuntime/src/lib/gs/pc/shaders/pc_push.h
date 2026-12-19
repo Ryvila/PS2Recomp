@@ -20,7 +20,7 @@ layout(push_constant, std430) uniform Push
     ivec4 alphaTest;    // atst, aref, pass (0 keep passing pixels, 1 keep failing ones, 2 no test), tcc
     ivec4 tex0;         // TBP0 (blocks), TBW, PSM, GPU CLUT slot + 1 (0: the palette uniform)
     ivec4 texInfo;      // texture width, height (texels), TEXA (ta0 | ta1 << 8 | aem << 16), FOGCOL (r | g << 8 | b << 16)
-    vec4 misc;          // x: FIX / 128 (blend C = FIX), y: FBA (alpha | 0x80), z: C = As (0), FIX (1), Ad (2),
+    vec4 misc;          // x: FIX / 128 (blend C = FIX; a cut-out, texMode.z 1048576: its drawn texels' lowest alpha / 128), y: FBA (alpha | 0x80), z: C = As (0), FIX (1), Ad (2),
                         // w: colour pass output mode
     ivec4 dest;         // x: DATE from the copy of the target (0 off, 1 pass when Ad < 0x80 (DATM 0), 2 pass when
                         // Ad >= 0x80; DATE is otherwise a stencil test), 3/4: a stencil pass (only the pixels written

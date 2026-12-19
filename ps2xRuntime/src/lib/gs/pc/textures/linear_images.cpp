@@ -288,7 +288,12 @@ void Renderer::linBind(DrawState &ds, const GSTex0Reg &curTex0)
             li.minA = 255;
             for (uint32_t i = 0; i < n; ++i)
                 if (used[i])
-                    li.minA = std::min(li.minA, clutEntryAlpha(li.pal[i], texa));
+                {
+                    const int a = clutEntryAlpha(li.pal[i], texa);
+                    li.minA = std::min(li.minA, a);
+                    if (a > 0)
+                        li.coverA = li.coverA < 0 ? a : std::min(li.coverA, a);
+                }
         }
         linPending.push_back(key);
         count("linear images: queued");

@@ -1227,6 +1227,7 @@ public:
     void linApply(DrawState &ds, const LinImage &li)
     {
         ds.linMinA = li.minA;
+        ds.coverA = li.coverA;
         ds.push.texOffset[1] = static_cast<int32_t>(li.slot) + 1;
         ds.replaced = true;
         ds.linear = true;
@@ -1635,8 +1636,38 @@ public:
     {
         legendia_letterbox::Result r;
         const bool fill = letterboxMode() == Letterbox::Fill;
-        if (!legendia_letterbox::detect(st, v, n, vram, r, fill ? out : nullptr))
+        // (The texels the check reads are made current in the VRAM copy, and the palette is the CLUT buffer's. A
+        // picture that fades in from white has a palette the game draws: that one is taken from the target's image
+        // (clutFromTarget) and is never in the VRAM copy, where the check read it, so the bars did not read as black
+        // and the picture was shown unfilled; the user, 2026-12-19.)
+        int paletteFrom = -1; // (debug log: 0 at CBP, 1 the CLUT buffer, 2 not known)
+        const legendia_letterbox::Prepare prepare = [&](int x0, int y0, int x1, int y1, const uint32_t *&clut)
+        {
+            const GSTex0Reg &tx = st.context.tex0;
+            PageSet pages = tcPagesOf(tx.tbp0, tx.tbw, tx.psm, x0, y0, x1, y1);
+            pages.set((tx.cbp >> 5) % kPages);
+            pages.set(((tx.cbp >> 5) + 1u) % kPages);
+            namedSettlePages(pages, "letterboxed picture");
+            syncPagesToVram(pages, "letterboxed picture");
+            paletteFrom = clutSnapActive ? 2 : 0;
+            return clutSnapActive ? legendia_letterbox::Palette::Unknown : legendia_letterbox::Palette::AtCbp;
+        };
+        int why = 0;
+        if (!legendia_letterbox::detect(st, v, n, vram, r, fill ? out : nullptr, &prepare, &why))
+        {
+            // Debug PS2X_PC_LETTERBOX_LOG=1: each large 8-bit textured draw that is not taken as such a picture (the
+            // step of the check that said no, and the rows it found), once per answer.
+            static const bool s_log = std::getenv("PS2X_PC_LETTERBOX_LOG") != nullptr;
+            if (s_log)
+            {
+                static std::unordered_set<uint64_t> s_seen;
+                const int q[7] = {why, r.top, r.bot, r.r0, r.r1, paletteFrom, static_cast<int>(g_legendiaVsyncTickForDebug.load(std::memory_order_relaxed) / 1000u)};
+                if (why >= 10 && s_seen.insert(fnv(fnv(1469598103934665603ull, q, sizeof(q)), &st.context.tex0, sizeof(st.context.tex0))).second)
+                    std::fprintf(stderr, "[gs] picture: not taken (step %d, band rows %d-%d of %d-%d, %.2f:1; tbp %u cbp %u; palette %d)\n", why, r.top, r.bot, r.r0, r.r1, r.aspect,
+                                 static_cast<unsigned>(st.context.tex0.tbp0), static_cast<unsigned>(st.context.tex0.cbp), paletteFrom);
+            }
             return false;
+        }
         if (g_legendiaPicturePresents.exchange(4, std::memory_order_relaxed) == 0)
             std::fprintf(stderr, "[gs] picture: letterboxed still (tbp %u cbp %u, band rows %d-%d of %d-%d, %.2f:1)\n", st.context.tex0.tbp0,
                          st.context.tex0.cbp, r.top, r.bot, r.r0, r.r1, r.aspect);

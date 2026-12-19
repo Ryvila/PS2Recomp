@@ -563,6 +563,9 @@ float cutoutAlpha(float a, vec2 gx, vec2 gy, vec2 is, float full)
 {
     if (!TEX_LEVELS || (pc.texMode.z & 1048576) == 0)
         return a;
+    // (misc.x: the lowest alpha a drawn texel of the game's texture has, over 128; 0 not known. gs/pc/draw/submit.cpp.)
+    if (pc.misc.z != 1.0 && pc.misc.x > 0.0)
+        full = min(full, pc.misc.x * 128.0);
     // Image texels per pixel, across the narrower way: a surface seen nearly from its side is averaged far along one way
     // only, which says nothing of its edge (a tree trunk lost its outermost pixels).
     vec2 a0 = gx * is, a1 = gy * is;

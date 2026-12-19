@@ -1124,6 +1124,17 @@ void Renderer::submitOne(const GSDrawState &st, uint64_t stateGen, const GSVerte
             count("cut-outs: the image has no clear texel (drawn whole)");
         }
     }
+    // [legendia] The rule measures an averaged alpha against the alpha of a texel that is drawn. That is not 0x80
+    // everywhere: the wonder chef's pig has 42 over all of its body (the alpha is a weight for a later pass) and clear
+    // texels only around its tail, so measured against the image's highest alpha the whole body counted as less than
+    // half covered and was cut wherever the image was smaller than its texels (a texture pack's larger image; the user,
+    // 2026-12-19). The measure is the lowest alpha the game's texture has in a texel that is not clear (misc.x, free in
+    // a draw that does not blend: a cut-out never does); not known (a texture without a CLUT): the highest, as before.
+    if ((ds.push.texMode[2] & kCutoutFlag) && ds.coverA > 0 && ds.push.misc[2] != 1.0f)
+    {
+        ds.push.misc[0] = static_cast<float>(std::min(ds.coverA, 128)) / 128.0f;
+        count("cut-outs: measured against the lowest alpha of a drawn texel");
+    }
     // Batch: the same targets and state append.
     h = fnv(1469598103934665603ull, &ds.push, sizeof(ds.push));
     const void *texPtr = ds.texture.get();

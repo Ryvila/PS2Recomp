@@ -385,6 +385,7 @@ Vulkan::ImageHandle Renderer::trLookupImpl(const GSDrawState &st, int &maxA)
                 trLastMinA = ti->minA;
                 trLastOrigMinA = ti->origMinA;
                 trLastOrigUsedMinA = ti->origUsedMinA;
+                trLastOrigCoverA = ti->origCoverA;
                 return ti->image;
             }
             // (state 0: let go under the memory budget; asked for again below)
@@ -519,7 +520,7 @@ Vulkan::ImageHandle Renderer::trLookupImpl(const GSDrawState &st, int &maxA)
     }
     TrImage &ti = trImages[n];
     if (ti.maxA == -2 && pal)
-        ti.origUsedMinA = texrep::usedMinAlpha(vram, tex.tbp0, tex.tbw, psm, tw, th, r, trClut.data(), tex.cpsm, tex.csa, st.texa.ta0, st.texa.ta1, st.texa.aem);
+        ti.origUsedMinA = texrep::usedMinAlpha(vram, tex.tbp0, tex.tbw, psm, tw, th, r, trClut.data(), tex.cpsm, tex.csa, st.texa.ta0, st.texa.ta1, st.texa.aem, &ti.origCoverA);
     if (ti.maxA == -2)
         ti.maxA = pal ? texrep::clutMaxAlpha(trClut.data(), psm, tex.cpsm, tex.csa, st.texa.ta0, st.texa.ta1, st.texa.aem, &ti.origMinA)
                       : texrep::texelMaxAlpha(vram, tex.tbp0, tex.tbw, psm, tw, th, r);
@@ -534,6 +535,7 @@ Vulkan::ImageHandle Renderer::trLookupImpl(const GSDrawState &st, int &maxA)
     trLastMinA = ti.minA;
     trLastOrigMinA = ti.origMinA;
     trLastOrigUsedMinA = ti.origUsedMinA;
+    trLastOrigCoverA = ti.origCoverA;
     return ti.image;
 }
 } // namespace ps2x::pc_renderer

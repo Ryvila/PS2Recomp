@@ -30,6 +30,7 @@ struct LinImage
     std::array<uint32_t, 256> pal{};
     uint64_t lastUse = 0;
     bool ready = false;
+    int coverA = -1; // the lowest among those entries that is not clear (-1: none, or no CLUT)
     int minA = -1; // the lowest alpha among the CLUT entries its texels use: no texel of any level is lower (-1: no CLUT, not known)
 };
  // let-go images by size (w | h << 16)

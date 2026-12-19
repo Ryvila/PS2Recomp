@@ -259,9 +259,10 @@ namespace texrep
             }
     }
     // [legendia] The lowest alpha among the palette entries the original's texels use (the region hashRect reads; the
-    // palette as hashClut reads it). 0: the texture has a clear texel.
+    // palette as hashClut reads it). 0: the texture has a clear texel. covered: the lowest among those that are not
+    // clear (-1: none), what a drawn texel of a cut-out has at least (pc_draw.frag cutoutAlpha).
     inline int usedMinAlpha(const uint8_t *vram, uint32_t tbp0, uint32_t tbw, uint32_t psm, uint32_t tw, uint32_t th, const Region &r, const uint32_t *clut,
-                            uint32_t cpsm, uint32_t csa, uint32_t ta0, uint32_t ta1, bool aem)
+                            uint32_t cpsm, uint32_t csa, uint32_t ta0, uint32_t ta1, bool aem, int *covered = nullptr)
     {
         std::array<bool, 256> used{};
         int x0, y0, x1, y1;
@@ -269,7 +270,7 @@ namespace texrep
         usedIndices(vram, tbp0, tbw, psm, x0, y0, x1, y1, used);
         const bool t4 = fourBit(psm);
         const uint32_t n = t4 ? 16u : 256u;
-        uint32_t lo = 255u;
+        uint32_t lo = 255u, cov = 256u;
         for (uint32_t i = 0; i < n; ++i)
         {
             if (!used[i])
@@ -283,7 +284,11 @@ namespace texrep
                 a = aem && v == 0u ? 0u : (v & 0x8000u) ? ta1 : ta0;
             }
             lo = std::min(lo, a & 255u);
+            if ((a & 255u) != 0u)
+                cov = std::min(cov, a & 255u);
         }
+        if (covered)
+            *covered = cov == 256u ? -1 : static_cast<int>(cov);
         return static_cast<int>(lo);
     }
 

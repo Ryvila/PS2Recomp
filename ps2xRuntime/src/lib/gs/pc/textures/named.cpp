@@ -547,6 +547,7 @@ void Renderer::namedLearn(uint64_t key, const DrawState &ds)
             return;
         n.linear = true;
         n.usedMinA = n.lin->minA;
+        n.coverA = n.lin->coverA;
         n.offset[1] = ds.push.texOffset[1];
         const uint32_t psm = static_cast<uint32_t>(ds.push.tex0[2]);
         if (paletted(psm))
@@ -569,6 +570,7 @@ void Renderer::namedLearn(uint64_t key, const DrawState &ds)
         n.minA = ds.repMinA;
         n.origMinA = ds.repOrigMinA;
         n.usedMinA = ds.repOrigUsedMinA;
+        n.coverA = ds.coverA;
     }
     if (namedCheck() && n.lin)
         for (uint16_t b : tcBlocksOf(static_cast<uint32_t>(ds.push.tex0[2]), static_cast<uint32_t>(ds.push.tex0[0]), static_cast<uint32_t>(ds.push.tex0[1]), n.lin->x0, n.lin->y0, n.lin->w, n.lin->h))
@@ -676,6 +678,7 @@ void Renderer::namedBind(DrawState &ds, const NamedTex &t)
     ds.repMinA = t.minA;
     ds.repOrigMinA = t.origMinA;
     ds.repOrigUsedMinA = t.usedMinA;
+    ds.coverA = t.coverA;
     ds.texFlags |= kTrFlag;
 }
 
@@ -687,6 +690,7 @@ void Renderer::namedBindLinear(DrawState &ds, const NamedTex &t)
     ds.replaced = true;
     ds.linear = true;
     ds.linMinA = t.usedMinA;
+    ds.coverA = t.coverA;
     ds.texFlags |= kTrFlag;
     ds.push.texMode[2] |= kTrFlag;
 }

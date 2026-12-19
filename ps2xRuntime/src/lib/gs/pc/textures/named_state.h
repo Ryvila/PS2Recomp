@@ -68,6 +68,7 @@ struct NamedTex
     uint64_t *slotUse = nullptr; // [legendia] its table slot's last use (trSlots' entry), while namedGen is slotGen
     uint64_t slotGen = 0;
     int32_t offset[2] = {0, 0}, clutWord = 0, info = 0;
+    int coverA = -1; // (LinImage::coverA or TrImage::origCoverA)
     int minA = 0, origMinA = 0, usedMinA = -1; // (usedMinA: the lowest alpha the texels have, LinImage::minA or TrImage::origUsedMinA)
     uint64_t texels = 0;
     std::string why; // (debug, namedCheck: when it was learned)

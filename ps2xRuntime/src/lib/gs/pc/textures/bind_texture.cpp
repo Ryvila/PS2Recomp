@@ -326,6 +326,7 @@ bool Renderer::bindTexture(const GSDrawState &st, DrawState &ds, const Target *d
             ds.repMinA = trLastMinA;
             ds.repOrigMinA = trLastOrigMinA;
             ds.repOrigUsedMinA = trLastOrigUsedMinA;
+            ds.coverA = trLastOrigCoverA;
             ds.texFlags |= kTrFlag;
             ds.push.texOffset[1] = trTableSlot(ds.texture); // (0: its image in uTex; pc_draw.frag replacementTexel)
             count("textures replaced (texture pack)");

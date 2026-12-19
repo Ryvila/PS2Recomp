@@ -36,6 +36,7 @@ struct DrawStateFields
     VkRect2D scissor{};
     int outMode = 1;         // the colour pass' shader output (pc_draw.frag, misc.w)
     bool mulDst = false;     // Cd * C: a second colour pass dst += dst * max(C - 1, 0)
+    int coverA = -1;         // [legendia] the lowest alpha a texel of the game's texture has that is not clear (LinImage::coverA, TrImage::origCoverA; -1: not known)
     int linMinA = -1;        // [legendia] a linear image: the lowest alpha its texels have (LinImage::minA; -1: not known)
     int repOrigUsedMinA = -1; // [legendia] a texture pack image: the lowest alpha the original's texels have (TrImage::origUsedMinA; -1: not known)
     int repMinA = 0;         // [legendia] a texture pack image: no texel has a lower alpha (TrImage::minA)

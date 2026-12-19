@@ -21,6 +21,7 @@ struct TrImage
     uint64_t lastUse = 0;
     size_t bytes = 0;
     int origMinA = 0; // the original palette's lowest alpha (worked out with maxA; 0: not known)
+    int origCoverA = -1; // [legendia] ... the lowest among those entries that is not clear (texrep::usedMinAlpha covered; -1: none or not known)
     int origUsedMinA = -1; // [legendia] ... the lowest alpha among the entries its texels use (texrep::usedMinAlpha; -1: not known)
     int maxA = -2; // the original's highest alpha (texrep::clutMaxAlpha; -1 none, -2 not worked out yet)
     int minA = 0;  // [legendia] no texel of the image has a lower alpha (texrep::imageMinAlpha)
@@ -81,6 +82,7 @@ struct TexturePackState
 {
     int trLastOrigMinA = 0; // (its TrImage::origMinA)
     int trLastOrigUsedMinA = -1; // (its TrImage::origUsedMinA)
+    int trLastOrigCoverA = -1; // (its TrImage::origCoverA)
     int trLastMinA = 0; // (the image trLookup returned last: TrImage::minA)
  // texMode.z
     texrep::Pack trPack;
