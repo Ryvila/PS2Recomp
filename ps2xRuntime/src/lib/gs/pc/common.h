@@ -204,9 +204,21 @@ inline const bool g_pcEnv_PS2X_PC_NO_REGION_TEXBOX = std::getenv("PS2X_PC_NO_REG
 inline const bool g_pcEnv_PS2X_PC_NO_LINEAR_IMAGES = std::getenv("PS2X_PC_NO_LINEAR_IMAGES") != nullptr; // [legendia] bilinear draws through the GS's four texel reads (no linear images)
 // [legendia] A PCSX2 replacement pack folder (texpack/texture_pack.h). Read at first use, not at static initialisation:
 // main sets it from legendia.ini ([graphics] texture_pack) after the statics are initialised.
+// [legendia] An environment variable's text, kept: a copy, since the pointer getenv gives is only good until the
+// environment is next changed (the settings set variables after these are read; under Wine's C library the text read
+// before that was gone, and PS2X_TEX_REPLACE_LOG wrote no file on a Steam Deck).
+inline const char *envKept(const char *name)
+{
+    const char *v = std::getenv(name);
+    if (!v)
+        return nullptr;
+    char *copy = new char[std::strlen(v) + 1u];
+    std::strcpy(copy, v);
+    return copy;
+}
 inline const char *texReplaceFolder()
 {
-    static const char *folder = std::getenv("PS2X_TEX_REPLACE");
+    static const char *folder = envKept("PS2X_TEX_REPLACE");
     return folder;
 }
 #define g_pcEnv_PS2X_TEX_REPLACE texReplaceFolder()
@@ -235,10 +247,13 @@ inline const double g_pcEnv_PS2X_TEX_REPLACE_WAIT_MS = std::getenv("PS2X_TEX_REP
 // such a frame is shown as it is).
 // (the images' smaller levels are made every session and not kept on disk: for comparing with the kept ones)
 inline const bool g_pcEnv_PS2X_TEX_REPLACE_NO_KEEP = std::getenv("PS2X_TEX_REPLACE_NO_KEEP") != nullptr;
+// (no image is asked for ahead of its draw, and nothing is learned: texpack/preload.h)
+inline const bool g_pcEnv_PS2X_TEX_REPLACE_NO_AHEAD = std::getenv("PS2X_TEX_REPLACE_NO_AHEAD") != nullptr;
+inline const int g_pcEnv_PS2X_TEX_REPLACE_THREADS = std::getenv("PS2X_TEX_REPLACE_THREADS") ? std::atoi(std::getenv("PS2X_TEX_REPLACE_THREADS")) : 0; // (0: by the cores)
 inline const double g_pcEnv_PS2X_TEX_REPLACE_HOLD_MS = std::getenv("PS2X_TEX_REPLACE_HOLD_MS") ? std::atof(std::getenv("PS2X_TEX_REPLACE_HOLD_MS")) : 50.0;
 inline const bool g_pcEnv_PS2X_TEX_REPLACE_SYNC = std::getenv("PS2X_TEX_REPLACE_SYNC") != nullptr; // tests: load a replacement at once (no loader thread)
 inline const uint64_t g_pcEnv_PS2X_TEX_REPLACE_BUDGET = std::getenv("PS2X_TEX_REPLACE_BUDGET_MB") ? std::strtoull(std::getenv("PS2X_TEX_REPLACE_BUDGET_MB"), nullptr, 10) << 20 : 4096ull << 20; // the replacement images' GPU memory
-inline const char *const g_pcEnv_PS2X_TEX_REPLACE_LOG = std::getenv("PS2X_TEX_REPLACE_LOG"); // the names seen, with hit or miss, one line each
+inline const char *const g_pcEnv_PS2X_TEX_REPLACE_LOG = envKept("PS2X_TEX_REPLACE_LOG"); // the names seen, with hit or miss, one line each
 inline const bool g_pcEnv_PS2X_PC_NO_TEXCACHE = std::getenv("PS2X_PC_NO_TEXCACHE") != nullptr; // debug: every texel from the GS layout
 inline const bool g_pcEnv_PS2X_PC_NO_PAGE_CARRY = std::getenv("PS2X_PC_NO_PAGE_CARRY") != nullptr; // [legendia] debug: another layout's pages through the VRAM (resolveTarget)
 inline const bool g_pcEnv_PS2X_PC_NO_VARIANTS = std::getenv("PS2X_PC_NO_VARIANTS") != nullptr; // debug: pc_draw.frag in full for every draw

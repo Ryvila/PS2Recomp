@@ -1244,6 +1244,22 @@ public:
     void linRun();
 
     void trEvict();
+    void trReadsTick(); // the disc's reads since the last frame (texpack/preload.h): their images asked for ahead
+    void trLearn(const texrep::Name &n); // an image a draw asked for that no read had asked for ahead
+    // A draw needs the image: asked for now, or, when it was asked for ahead and has not come, waited for.
+    void trNeed(const texrep::Name &n, TrImage &ti)
+    {
+        if (ti.state == 0)
+            trRequest(n, ti);
+        else if (ti.state == 1 && ti.ahead)
+        {
+            ti.ahead = false;
+            ++trAsked;
+            count("texrep: images asked ahead that a draw had to wait for");
+            trLoader.hurry(n);
+            trWaitFirst(n);
+        }
+    }
 
     void trWaitFirst(const texrep::Name &n)
     {
@@ -1266,9 +1282,15 @@ public:
     {
         trDone.clear();
         trLoader.take(trDone);
-        trAsked -= std::min(trAsked, static_cast<uint32_t>(trDone.size()));
         for (auto &d : trDone)
+        {
+            // (an image asked for ahead that no draw has waited for is not one the frame was short of)
+            if (TrImage &ti = trImages[d.name]; ti.ahead)
+                ti.ahead = false;
+            else if (trAsked)
+                --trAsked;
             trTakeOne(d);
+        }
         trDone.clear();
     }
 

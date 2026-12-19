@@ -127,8 +127,7 @@ uint32_t Renderer::textSource(uint32_t id)
     if (p.state == 2u)
     {
         TrImage &ti = trImages[p.name];
-        if (ti.state == 0)
-            trRequest(p.name, ti);
+        trNeed(p.name, ti);
         if (ti.state == 3)
             p.state = 1u;
         else if (ti.state == 2 && ti.image)

@@ -56,7 +56,7 @@ void GSPcBackend::Reset()
 static uint64_t s_seriesPicture = 0;
 static void seriesLog(const char *how, const GSDrawState &st, const GSVertex *v, uint32_t count, uint32_t per)
 {
-    static const char *const s_env = std::getenv("PS2X_PC_SERIES_LOG");
+    static const char *const s_env = envKept("PS2X_PC_SERIES_LOG");
     if (!s_env)
         return;
     static const unsigned long long s_first = std::strtoull(s_env, nullptr, 10);

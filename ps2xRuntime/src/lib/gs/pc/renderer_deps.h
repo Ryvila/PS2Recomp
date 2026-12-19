@@ -4,6 +4,7 @@
 #include "common.h"
 #include "geometry/primitive_geometry.h"
 #include "texpack/texture_pack.h"
+#include "texpack/preload.h"
 
 #include "runtime/gs/gs_letterbox.h"
 #include "runtime/gs/gs_pc_backend.h"

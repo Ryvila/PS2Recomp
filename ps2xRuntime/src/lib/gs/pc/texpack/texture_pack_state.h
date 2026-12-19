@@ -17,6 +17,8 @@ inline constexpr int kTrFlag = 16384;
 struct TrImage
 {
     int state = 0; // 1 requested, 2 on the GPU, 3 failed
+    bool ahead = false;     // requested ahead of any draw (texpack/preload.h), and no draw has waited for it
+    uint64_t loadedUse = 0; // lastUse as it was set when the image came (a later value: a draw used it)
     Vulkan::ImageHandle image;
     uint64_t lastUse = 0;
     size_t bytes = 0;
@@ -108,6 +110,23 @@ struct TexturePackState
     std::chrono::steady_clock::time_point trHeldSince{};
 
     std::vector<texrep::Loader::Done> trDone;
+    std::vector<texrep::DiscRead> trReads;
+    // Images asked for ahead (texpack/preload.h): what was learned, the disc's recent reads, and the reads that
+    // asked, until it is known which of their images were drawn.
+    texrep::AheadMap trAhead;
+    struct TrAheadFire
+    {
+        uint64_t vb;
+        uint32_t key;
+        uint64_t useClock;
+    };
+    std::deque<std::pair<uint64_t, uint32_t>> trRunStarts; // (vblank, the read's first sector)
+    std::deque<TrAheadFire> trAheadFires;
+    std::array<uint32_t, 8> trReadEnds{}; // where the recent reads ended (a read that goes on from one is the same run)
+    uint32_t trReadEndAt = 0;
+    uint64_t trVb = 0, trAheadSavedVb = 0;
+    bool trAheadDirty = false;
+    std::string trAheadFile;
 
     uint64_t trBytes = 0;
 

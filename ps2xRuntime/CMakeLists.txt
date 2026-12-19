@@ -548,7 +548,11 @@ target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
 # [legendia] docs/plan.md phase 1b: paraLLEl-GS (Vulkan compute GS, LGPLv3+) as a GS backend, PS2X_GS_RENDERER=parallel.
 set(PS2X_PARALLEL_GS_DIR "" CACHE PATH "paraLLEl-GS checkout (tools/parallel-gs); empty builds without it")
 if(PS2X_PARALLEL_GS_DIR AND EXISTS "${PS2X_PARALLEL_GS_DIR}/CMakeLists.txt")
-    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    # [legendia] (the C library the whole build was given, when it was given one: scripts/build/build_game.bat links
+    # it into the program)
+    if(NOT CMAKE_MSVC_RUNTIME_LIBRARY)
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    endif()
     set(PARALLEL_GS_STANDALONE ON CACHE BOOL "" FORCE)
     add_subdirectory(${PS2X_PARALLEL_GS_DIR} parallel-gs EXCLUDE_FROM_ALL)
     target_sources(ps2_runtime PRIVATE src/lib/gs/gs_parallel_backend.cpp)

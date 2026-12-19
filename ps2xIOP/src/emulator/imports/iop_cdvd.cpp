@@ -1244,6 +1244,7 @@ namespace ps2x::iop::detail
 
         void logRead(uint32_t lsn, uint32_t sectors, uint32_t destination, bool ok)
         {
+            ps2x::iop::discReadHook(lsn, sectors); // [legendia] (host_clock.h)
             // [legendia] PS2X_CD_LOG=1 logs every drive read with the file it falls in.
             static const bool s_cdLog = std::getenv("PS2X_CD_LOG") != nullptr;
             if (!s_cdLog)
@@ -1363,8 +1364,15 @@ namespace ps2x::iop
     namespace
     {
         std::atomic<GuestClockFn> g_guestClock{nullptr};
+        std::atomic<DiscReadFn> g_discRead{nullptr};
     }
     void setGuestClock(GuestClockFn fn) noexcept { g_guestClock.store(fn, std::memory_order_release); }
+    void setDiscReadHook(DiscReadFn fn) noexcept { g_discRead.store(fn, std::memory_order_release); }
+    void discReadHook(unsigned lsn, unsigned sectors) noexcept
+    {
+        if (const DiscReadFn fn = g_discRead.load(std::memory_order_acquire))
+            fn(lsn, sectors);
+    }
     std::time_t guestNow() noexcept
     {
         const GuestClockFn fn = g_guestClock.load(std::memory_order_acquire);

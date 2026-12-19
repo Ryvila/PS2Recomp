@@ -119,6 +119,52 @@ LONG WINAPI crashToLog(EXCEPTION_POINTERS *info)
 }
 #endif
 
+// debug.txt next to the program: lines NAME=value (names beginning with PS2X_; # starts a comment) that are set as
+// environment variables, for a measurement where there is no command line to type them on (a Steam Deck). Many of
+// them are read before main, so the program starts itself again with them set, waits, and ends with that one's exit
+// code. Called first in main.
+void legendiaDebugFile()
+{
+#if defined(_WIN32)
+    if (std::getenv("LEGENDIA_DEBUG_FILE"))
+        return;
+    wchar_t path[MAX_PATH * 4];
+    const DWORD n = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+    if (n == 0u || n >= std::size(path))
+        return;
+    std::FILE *f = _wfopen((fs::path(path).parent_path() / "debug.txt").c_str(), L"r");
+    if (!f)
+        return;
+    char line[1024];
+    bool any = false;
+    while (std::fgets(line, sizeof(line), f))
+    {
+        std::string s(line);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' '))
+            s.pop_back();
+        const size_t eq = s.find('=');
+        if (s.rfind("PS2X_", 0) != 0 || eq == std::string::npos)
+            continue;
+        SetEnvironmentVariableA(s.substr(0, eq).c_str(), s.substr(eq + 1).c_str());
+        any = true;
+    }
+    std::fclose(f);
+    if (!any)
+        return;
+    SetEnvironmentVariableA("LEGENDIA_DEBUG_FILE", "1");
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::wstring command = GetCommandLineW();
+    if (!CreateProcessW(path, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi))
+        return;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    ExitProcess(code);
+#endif
+}
+
 // The program's own path (argv[0] may be a bare name).
 std::filesystem::path legendiaProgramPath(const char *argv0)
 {

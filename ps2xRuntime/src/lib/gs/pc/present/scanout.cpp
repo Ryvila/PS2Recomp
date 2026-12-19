@@ -12,6 +12,8 @@ Vulkan::ImageHandle Renderer::scanout(uint64_t pmode, uint64_t dispfb1, uint64_t
     // [legendia] The frame was drawn without a pack's image it had asked for (trShort): the picture before stays.
     if (trLoader.ready.load(std::memory_order_acquire) != 0u)
         trTakeLoaded();
+    if (g_pcEnv_PS2X_TEX_REPLACE)
+        trReadsTick();
     const bool shortFrame = trShort;
     trShort = trAsked != 0u; // (what has not come yet may be drawn before it does, by a draw that asks for nothing)
     bool hold = false;

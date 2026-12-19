@@ -128,6 +128,7 @@ void legendiaClearEeYield() noexcept { g_legendiaEeYield = false; }
 #include <unordered_map>
 #include <unordered_set>
 #include <sstream>
+namespace texrep { void noteDiscRead(unsigned lsn, unsigned sectors); } // [legendia] gs/pc/texpack/preload.h
 uint32_t legendiaVu1StatusObservableMask(); // [legendia] vu/ps2_vu1_compiled.cpp
 
 // [legendia] PS2X_VU1_TIME=<from>,<to>: host time inside VU1 programs (MSCAL and MSCNT, with their XGKICKs into the GS
@@ -1698,6 +1699,7 @@ namespace
         if (g_padRecordFile || !g_padReplay.empty())
             ps2x::iop::setHostPadHook(&padRecordHook);
         ps2x::iop::setGuestClock(&guestClock);
+        ps2x::iop::setDiscReadHook(&texrep::noteDiscRead); // [legendia] (gs/pc/texpack/preload.h)
         std::fprintf(stderr, "[rtc] start=%lld\n", static_cast<long long>(g_rtcStart));
     }
 }

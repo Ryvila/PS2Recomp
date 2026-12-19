@@ -722,17 +722,43 @@ void Renderer::namedKillWords(const uint32_t *patch, uint32_t patchCount, const 
     if ((pages & namedPages).none())
         return;
     namedWritten.clear();
+    auto mark = [&](uint32_t block, uint64_t bits)
+    {
+        uint64_t &b = namedWrittenWords[block];
+        if (b == 0u)
+            namedWritten.push_back(static_cast<uint16_t>(block));
+        b |= bits;
+    };
     gsupload::forEachRun(patch, patchCount, [&](uint32_t w0, uint32_t n, const uint32_t *, const uint32_t *m)
     {
-        for (uint32_t k = 0; k < n; ++k)
+        if (m)
         {
-            if (m && m[k] == 0u)
-                continue;
-            const uint32_t w = (w0 + k) & 0xFFFFFu;
-            uint64_t &b = namedWrittenWords[w >> 6];
-            if (b == 0u)
-                namedWritten.push_back(static_cast<uint16_t>(w >> 6));
-            b |= 1ull << (w & 63u);
+            for (uint32_t k = 0; k < n; ++k)
+                if (m[k] != 0u)
+                {
+                    const uint32_t w = (w0 + k) & 0xFFFFFu;
+                    mark(w >> 6, 1ull << (w & 63u));
+                }
+            return;
+        }
+        // A run written whole: its words marked 64 at a time, not one by one (the transfers of a field area are
+        // 200 to 600 MB a second, and this was a third of the GS worker's time on a Steam Deck).
+        for (uint32_t w = w0 & 0xFFFFFu; n != 0u;)
+        {
+            const uint32_t part = std::min(n, 0x100000u - w); // (to the end of the VRAM; the rest from its start)
+            const uint32_t last = w + part - 1u;
+            const uint64_t head = ~0ull << (w & 63u), tail = ~0ull >> (63u - (last & 63u));
+            if ((w >> 6) == (last >> 6))
+                mark(w >> 6, head & tail);
+            else
+            {
+                mark(w >> 6, head);
+                for (uint32_t b = (w >> 6) + 1u; b < (last >> 6); ++b)
+                    mark(b, ~0ull);
+                mark(last >> 6, tail);
+            }
+            n -= part;
+            w = 0u;
         }
     });
     namedScratch.clear();

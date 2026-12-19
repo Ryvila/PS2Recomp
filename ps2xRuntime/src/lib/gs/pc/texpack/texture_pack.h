@@ -711,6 +711,7 @@ namespace texrep
         // upload there (the copy into a staging buffer), so its own thread only records the transfer.
         std::function<void(Done &)> prepare;
         bool mips = false; // an image with one level gets its smaller ones (mip_chain.h; set before the first request)
+        unsigned threadCount = 0; // the loader threads (0: by the cores; set before the first request)
         std::string cacheFolder; // where those levels are kept between sessions (loadPrepared; set before the first request)
         ~Loader()
         {
@@ -722,18 +723,35 @@ namespace texrep
             for (std::thread &t : threads)
                 t.join();
         }
-        void request(const Name &n, const std::string &path)
+        // `first`: before what is already asked for (an image a draw waits for goes before those asked for ahead).
+        void request(const Name &n, const std::string &path, bool first = true)
         {
             {
                 std::lock_guard<std::mutex> g(mu);
                 // A few threads, so a screen of new images is read side by side (a file's read waits on the disk, and a
-                // new image's levels on the processor): a quarter of the cores, at least one and at most four.
+                // new image's levels on the processor): half of the cores, at least two and at most four (threadCount).
                 if (threads.empty())
-                    for (unsigned i = 0, n = std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 4u); i < n; ++i)
+                    for (unsigned i = 0, n = threadCount ? threadCount : std::clamp(std::thread::hardware_concurrency() / 2u, 2u, 4u); i < n; ++i)
                         threads.emplace_back([this] { run(); });
-                in.push_back({n, path, std::chrono::steady_clock::now()});
+                if (first)
+                    in.push_front({n, path, std::chrono::steady_clock::now()});
+                else
+                    in.push_back({n, path, std::chrono::steady_clock::now()});
             }
             cv.notify_one();
+        }
+        // An image asked for ahead that a draw now waits for: before the others, when it has not been started.
+        void hurry(const Name &n)
+        {
+            std::lock_guard<std::mutex> g(mu);
+            for (auto it = in.begin(); it != in.end(); ++it)
+                if (it->name == n)
+                {
+                    Job job = std::move(*it);
+                    in.erase(it);
+                    in.push_front(std::move(job));
+                    return;
+                }
         }
         std::atomic<uint32_t> ready{0};
         // [legendia] Waits (at most until `until`) for the image `n` to be done; true when it is (take it with take).

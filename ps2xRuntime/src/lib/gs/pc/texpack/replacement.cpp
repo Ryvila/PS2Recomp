@@ -23,13 +23,137 @@ void Renderer::trEvict()
     }
 }
 
+void Renderer::trReadsTick()
+{
+    trReads.clear();
+    texrep::takeDiscReads(trReads);
+    trVb = g_legendiaVsyncTickForDebug.load(std::memory_order_relaxed);
+    if (!trReads.empty())
+        trOpen();
+    if (trAheadFile.empty())
+        return;
+    for (const texrep::DiscRead &r : trReads)
+    {
+        // A read that goes on where another ended is the same run (a file read in pieces, a sound or movie stream):
+        // the run's first read is what tells.
+        bool goesOn = false;
+        for (uint32_t &end : trReadEnds)
+            if (end == r.lsn && end != 0u)
+            {
+                end = r.lsn + r.sectors;
+                goesOn = true;
+                break;
+            }
+        if (goesOn)
+            continue;
+        trReadEnds[trReadEndAt++ % trReadEnds.size()] = r.lsn + r.sectors;
+        trRunStarts.push_back({trVb, r.lsn});
+        uint32_t asked = 0;
+        if (const auto it = trAhead.find(r.lsn); it != trAhead.end() && !it->second.empty())
+        {
+            for (const texrep::AheadEntry &e : it->second)
+            {
+                const auto file = trPack.files.find(e.name);
+                if (file == trPack.files.end())
+                    continue;
+                TrImage &ti = trImages[e.name];
+                if (ti.state != 0)
+                    continue;
+                ti.state = 1;
+                ti.ahead = true;
+                trLoader.request(e.name, file->second, false);
+                ++asked;
+                count("texrep: images asked ahead (after a read of the disc)");
+            }
+            trAheadFires.push_back({trVb, r.lsn, trUseClock});
+        }
+        if (trLog)
+            std::fprintf(trLog, "read vb=%llu lsn=0x%x sectors=%u: %u images asked ahead\n", static_cast<unsigned long long>(trVb), r.lsn, r.sectors, asked);
+    }
+    while (!trRunStarts.empty() && trRunStarts.front().first + texrep::kAheadWindow < trVb)
+        trRunStarts.pop_front();
+    // A read's window is over: the images no draw used since lose a point, the others gain one.
+    while (!trAheadFires.empty() && trAheadFires.front().vb + texrep::kAheadWindow < trVb)
+    {
+        const TrAheadFire fire = trAheadFires.front();
+        trAheadFires.pop_front();
+        const auto it = trAhead.find(fire.key);
+        if (it == trAhead.end())
+            continue;
+        std::vector<texrep::AheadEntry> &list = it->second;
+        for (size_t i = 0; i < list.size();)
+        {
+            const auto im = trImages.find(list[i].name);
+            const bool used = im != trImages.end() && im->second.state == 2 && im->second.lastUse > std::max(fire.useClock, im->second.loadedUse);
+            if (used && list[i].score < texrep::kAheadScoreMax)
+            {
+                ++list[i].score;
+                trAheadDirty = true;
+            }
+            else if (!used)
+            {
+                trAheadDirty = true;
+                if (--list[i].score == 0u)
+                {
+                    list[i] = list.back();
+                    list.pop_back();
+                    count("texrep: images no longer asked ahead (not drawn after the read)");
+                    continue;
+                }
+            }
+            ++i;
+        }
+    }
+    if (trAheadDirty && trAheadSavedVb + texrep::kAheadWindow < trVb)
+    {
+        trAheadDirty = false;
+        trAheadSavedVb = trVb;
+        texrep::saveAhead(trAheadFile, trAhead);
+    }
+}
+
+void Renderer::trLearn(const texrep::Name &n)
+{
+    if (trAheadFile.empty())
+        return;
+    size_t keys = 0;
+    for (auto r = trRunStarts.rbegin(); r != trRunStarts.rend() && keys < texrep::kAheadKeys; ++r)
+    {
+        bool seen = false; // (the same read again within the window counts once)
+        for (auto q = trRunStarts.rbegin(); q != r && !seen; ++q)
+            seen = q->second == r->second;
+        if (seen)
+            continue;
+        ++keys;
+        std::vector<texrep::AheadEntry> &list = trAhead[r->second];
+        bool have = false;
+        for (texrep::AheadEntry &e : list)
+            if (e.name == n)
+            {
+                have = true;
+                if (e.score < texrep::kAheadScoreMax)
+                {
+                    ++e.score;
+                    trAheadDirty = true;
+                }
+                break;
+            }
+        if (!have && list.size() < texrep::kAheadPerKey)
+        {
+            list.push_back({n, texrep::kAheadScoreNew});
+            trAheadDirty = true;
+            count("texrep: images learned for a read of the disc");
+        }
+    }
+}
+
 void Renderer::trTakeOne(texrep::Loader::Done &d)
 {
     {
         TrImage &ti = trImages[d.name];
         ++namedGen; // (the names were given what stood in for it)
         if (trLog && d.asked != std::chrono::steady_clock::time_point{})
-            std::fprintf(trLog, "took %s %ux%u %zu KB: queued %.2f ms, read %.2f ms (%s), prepare %.2f ms, taken after %.2f ms\n", texrep::formatName(d.name).c_str(),
+            std::fprintf(trLog, "took vb=%llu %s %ux%u %zu KB: queued %.2f ms, read %.2f ms (%s), prepare %.2f ms, taken after %.2f ms\n", static_cast<unsigned long long>(g_legendiaVsyncTickForDebug.load(std::memory_order_relaxed)), texrep::formatName(d.name).c_str(),
                          d.img.width, d.img.height, d.bytes / 1024u, d.msQueued, d.msRead, d.kept ? "levels kept" : "levels made", d.msPrepare,
                          std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - d.asked).count());
         if (!d.ok)
@@ -68,7 +192,7 @@ void Renderer::trTakeOne(texrep::Loader::Done &d)
         if (ti.image)
         {
             ti.bytes = d.bytes ? d.bytes : d.img.bytes();
-            ti.lastUse = ++trUseClock;
+            ti.lastUse = ti.loadedUse = ++trUseClock;
             trBytes += ti.bytes;
             count("texrep: images loaded");
             if (d.img.levels > 1u)
@@ -309,11 +433,17 @@ void Renderer::trOpen()
     {
         trLoaded = true;
         trLoader.mips = texFilter() != 0;
+        trLoader.threadCount = static_cast<unsigned>(std::clamp(g_pcEnv_PS2X_TEX_REPLACE_THREADS, 0, 16));
         if (!g_pcEnv_PS2X_TEX_REPLACE_NO_STAGE)
             trLoader.prepare = [dev = &device, ti = trThreadIndex](texrep::Loader::Done &d) { trStage(*dev, d, ti); };
         // The images' smaller levels are kept next to the pipeline cache.
         if (!g_pcEnv_PS2X_TEX_REPLACE_NO_KEEP)
             trLoader.cacheFolder = texrep::mipCacheFolder();
+        if (const std::string folder = texrep::mipCacheFolder(); !folder.empty() && !g_pcEnv_PS2X_TEX_REPLACE_NO_AHEAD && !g_pcEnv_PS2X_TEX_REPLACE_SYNC)
+        {
+            trAheadFile = folder + "/ahead.map";
+            texrep::loadAhead(trAheadFile, trAhead);
+        }
         const auto t0 = std::chrono::steady_clock::now();
         trPack.load(g_pcEnv_PS2X_TEX_REPLACE);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -347,6 +477,7 @@ void Renderer::trRequest(const texrep::Name &n, TrImage &ti)
     {
         trLoader.request(n, trPack.files.find(n)->second);
         ++trAsked;
+        trLearn(n);
         trWaitFirst(n);
     }
 }
@@ -536,8 +667,7 @@ Vulkan::ImageHandle Renderer::trLookupImpl(const GSDrawState &st, int &maxA)
         ti.maxA = pal ? texrep::clutMaxAlpha(trClut.data(), psm, tex.cpsm, tex.csa, st.texa.ta0, st.texa.ta1, st.texa.aem, &ti.origMinA)
                       : texrep::texelMaxAlpha(vram, tex.tbp0, tex.tbw, psm, tw, th, r);
     trRemember(bind, k1, k2, clutHash, pages, &ti);
-    if (ti.state == 0)
-        trRequest(n, ti);
+    trNeed(n, ti);
     if (ti.state != 2)
         return {};
     ti.lastUse = ++trUseClock;

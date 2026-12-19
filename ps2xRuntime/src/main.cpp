@@ -23,6 +23,7 @@
 extern std::string g_legendiaIniPath;                      // [legendia] defined below
 extern std::vector<std::string> g_legendiaSettingsOptions;
 // [legendia] The program on its own (legendia/stand_alone.cpp).
+void legendiaDebugFile();
 void legendiaLibraryFolder();
 std::filesystem::path legendiaProgramPath(const char *argv0);
 void legendiaStandAlone(const std::filesystem::path &folder);
@@ -499,6 +500,7 @@ int main(int argc, char *argv[])
     redirectStdioToLogcat();
 #endif
     setupTerminateLogger();
+    legendiaDebugFile();
     legendiaLibraryFolder();
     applySettings(argc >= 1 ? argv[0] : nullptr);
     // [legendia] --prepare-texture-pack: the smaller levels of every image of the texture pack legendia.ini names are
