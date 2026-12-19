@@ -8,9 +8,8 @@ include(FetchContent)
 
 FetchContent_Declare(
     nlohmann_json
-    GIT_REPOSITORY https://github.com/nlohmann/json.git
-    GIT_TAG v3.11.3
-    GIT_SHALLOW TRUE
+    # [legendia] A source archive of the commit tag v3.11.3 points to, so the build needs no Git.
+    URL https://github.com/nlohmann/json/archive/9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03.zip
 )
 FetchContent_MakeAvailable(nlohmann_json)
 

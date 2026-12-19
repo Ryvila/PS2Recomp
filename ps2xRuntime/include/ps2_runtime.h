@@ -246,13 +246,11 @@ inline void ps2TraceGuestWrite(uint8_t *rdram,
                                const R5900Context *ctx)
 {
     (void)rdram;
-    (void)guestAddr;
-    (void)size;
-    (void)valueLo;
-    (void)valueHi;
-    (void)op;
-    (void)ctx;
-    // TODO we dont need this anymore so on next release it will be deleted
+    // [legendia] debug: PS2X_WATCH=<hex>,<hex>,... logs guest stores within 0xE0 bytes after each address
+    extern bool legendiaWatchHit(uint32_t guestAddr, uint32_t size, uint64_t valueLo, uint64_t valueHi, const char *op, uint32_t pc, uint32_t ra);
+    extern bool g_ps2WatchEnabled; // [legendia] read once at startup (a function-local static cost a guard check per store)
+    if (g_ps2WatchEnabled)
+        legendiaWatchHit(guestAddr, size, valueLo, valueHi, op, ctx ? ctx->pc : 0u, ctx ? static_cast<uint32_t>(_mm_cvtsi128_si32(ctx->r[31])) : 0u);
 }
 
 inline void ps2TraceGuestRangeWrite(uint8_t *rdram,
@@ -268,6 +266,20 @@ inline void ps2TraceGuestRangeWrite(uint8_t *rdram,
     (void)ctx;
     // TODO we dont need this anymore so on next release it will be deleted
 }
+
+// [legendia] True on the IOP's own thread (PS2Runtime::iopSync).
+bool ps2OnIopWorkerThread() noexcept;
+
+// [legendia] The checkpoints a function passes while it runs: the cycles charged from the trace's start up to each
+// (PS2Runtime::eeCheckpointDueSlow; legendia/model_draw.cpp notes the places with it). EE thread only.
+struct EeCpTrace
+{
+    static constexpr uint32_t kMax = 40u;
+    uint32_t n = 0;
+    uint64_t sum = 0;
+    uint64_t at[kMax];
+};
+extern EeCpTrace *g_eeCpTrace;
 
 class PS2Runtime
 {
@@ -296,6 +308,8 @@ public:
     [[nodiscard]] int32_t findIopModuleByAddress(uint32_t iopAddress) const noexcept;
     [[nodiscard]] ps2x::iop::DebugSnapshot iopDebugSnapshot() const;
     uint32_t allocateIopMemory(uint32_t size, uint32_t alignment = 16u);
+    bool takeIopResetRequest() noexcept; // [legendia] see IopSubsystem::takeResetRequest
+    void scheduleIopReboot(uint64_t eeCycles) noexcept; // [legendia] the IOP reboots after this much EE time
     bool freeIopMemory(uint32_t address);
     bool readIopMemory(uint32_t address, void *destination, size_t size) const;
     bool writeIopMemory(uint32_t address, const void *source, size_t size);
@@ -335,10 +349,14 @@ public:
     };
 
     bool replaceFunction(uint32_t address, RecompiledFunction func);
+    bool addNativeEntry(uint32_t address, RecompiledFunction func); // [legendia]
     // TODO remove this later need to update all tests
     bool registerFunction(uint32_t address, RecompiledFunction func);
     RecompiledFunction lookupFunction(uint32_t address);
     bool hasFunction(uint32_t address) const;
+    // [legendia] The call debug hooks (PS2X_FUNC_HIST, PS2X_CALL_LOG, ...), kept out of the hot path.
+    void dispatchGuestBranchDebug(uint8_t *rdram, R5900Context *ctx, uint32_t targetPc, uint32_t sourcePc, bool isCall);
+    void dispatchGuestBranchDebugReturn(R5900Context *ctx, uint32_t targetPc, uint32_t fallthroughPc);
     bool dispatchGuestBranch(uint8_t *rdram,
                              R5900Context *ctx,
                              uint32_t targetPc,
@@ -346,6 +364,22 @@ public:
                              uint32_t fallthroughPc,
                              GuestBranchKind kind,
                              const char *debugName);
+    // [legendia] A JAL to a generated function, called directly (no lookup in the 6 MB function table, whose entry was
+    // a cache miss at nearly every call). The same decision and state as dispatchGuestBranch(DirectCall) when the
+    // table holds fn for targetPc, which the recompiler checked; with a debug hook on or a table entry replaced at run
+    // time, it is dispatchGuestBranch itself. Defined at the end of this header.
+    bool callDirect(uint8_t *rdram, R5900Context *ctx, RecompiledFunction fn, uint32_t targetPc, uint32_t sourcePc,
+                    uint32_t fallthroughPc);
+    // [legendia] A jump to code in another generated function (a tail call through a pointer, a branch out of the
+    // function, running on past its end): the generated code tail-calls it ([[clang::musttail]], PS2X_TRANSFER_TO and
+    // PS2X_JUMP_TRANSFER in ps2_runtime_macros.h), so the host stack stays as the guest's calls left it. Before, every
+    // such jump unwound every caller to the scheduler's loop, which started the target from the table and each caller
+    // again from it as the code returned into it (~800 000 times a second in the crowd, an emulator's dispatcher).
+    // The checkpoint is taken first, as the loop did (a loop of jumps between functions advances time and can be
+    // interrupted). eeTransferCheck: true to go on (ctx->pc set); false: return (a yield, or a debug hook is on, which
+    // goes through the loop as before). eeTransferTarget: the function to go on in, or null to return.
+    inline bool eeTransferCheck(R5900Context *ctx, uint32_t targetPc) noexcept;
+    RecompiledFunction eeTransferTarget(uint8_t *rdram, R5900Context *ctx, uint32_t targetPc, uint32_t sourcePc);
     void reportMissingFunction(uint8_t *rdram,
                                R5900Context *ctx,
                                uint32_t targetPc,
@@ -381,7 +415,18 @@ public:
     uint32_t guestCalloc(uint32_t count, uint32_t size, uint32_t alignment = 16u);
     uint32_t guestRealloc(uint32_t guestAddr, uint32_t newSize, uint32_t alignment = 16u);
     void guestFree(uint32_t guestAddr);
+    // The game's heap as SetupHeap set it (SetupHeap/EndOfHeap report it; the game's newlib malloc owns it).
     uint32_t guestHeapBase() const;
+    // [legendia] Guest memory the runtime itself uses (what the EE kernel keeps in its own memory on the hardware):
+    // 0x80000-0xFFFFF, between the kernel's RAM (0x0-0x7FFFF; the game's libkernel writes there) and the ELF
+    // (0x100000), which the game never touches. Interrupt/callback invocation stacks take the lower half,
+    // guestMalloc (SIF command packets, stacks of threads started without one, packets of the remaining stubs) the
+    // upper half. It never overlaps the game's heap.
+    static constexpr uint32_t kRuntimeCallbackStackBase = 0x00080000u;
+    static constexpr uint32_t kRuntimeCallbackStackEnd = 0x000C0000u;
+    static constexpr uint32_t kRuntimeHeapBase = 0x000C0000u;
+    static constexpr uint32_t kRuntimeHeapEnd = 0x00100000u;
+    uint32_t runtimeHeapBase() const { return kRuntimeHeapBase; }
     uint32_t guestHeapEnd() const;
     uint32_t guestHeapLimit() const;
     uint32_t reserveAsyncCallbackStack(uint32_t size, uint32_t alignment = 16u);
@@ -396,8 +441,35 @@ public:
     EeScheduler &eeScheduler();
     const EeScheduler &eeScheduler() const;
     void postEeEvent(EeEvent event);
-    bool eeCheckpointDue(uint32_t cycles = 32u) noexcept;
+    // [legendia] EE time of the generated code, PCSX2's model: every instruction has a cost in 1/8 cycles, and a
+    // block (up to a branch and its delay slot, a SYSCALL or the end of a function) costs max(1, sum / 8). The
+    // generated code adds a straight-line run's cost when it falls into a label (eeAddCycles8) and closes the block
+    // at its end (eeEndBlock); checkpoints and dispatches then charge the collected cycles to the EE scheduler.
+    void eeAddCycles8(uint32_t eighths) noexcept { m_eeBlockEighths += eighths; }
+    void eeEndBlock(uint32_t eighths) noexcept
+    {
+        const uint32_t total = m_eeBlockEighths + eighths;
+        m_eeBlockEighths = 0u;
+        m_eeBlockCycles += total >= 8u ? total >> 3u : 1u;
+    }
+    // [legendia] Charges fixed EE time, e.g. the BIOS syscall path a stubbed syscall thunk takes.
+    void eeChargeCycles(uint32_t cycles) noexcept { m_eeBlockCycles += cycles; }
+    uint32_t takeEeBlockCycles() noexcept
+    {
+        const uint64_t cycles = m_eeBlockCycles;
+        m_eeBlockCycles = 0u;
+        return static_cast<uint32_t>(cycles > 0xFFFFFFFFull ? 0xFFFFFFFFull : cycles);
+    }
+    // [legendia] The checkpoint of the generated code (PS2L_CHECKPOINT) and of calls between game functions: inline
+    // within the room (g_eeCpLimit, see ps2_memory.h), else eeCheckpointDueSlow. Defined at the end of ee_scheduler.h.
+    inline bool eeCheckpointDue(uint32_t cycles = 0u) noexcept;
+    bool eeCheckpointDueSlow(uint32_t cycles) noexcept;
     [[noreturn]] void eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc);
+    uint32_t m_eeBlockEighths = 0u;
+    uint64_t m_eeBlockCycles = 0u;
+    uint32_t m_intcSpinPc = 0u;       // [legendia] INTC_STAT spin detection (Load32)
+    uint64_t m_intcSpinCycle = 0u;
+    uint32_t m_intcSpinValue = 0u;
 
     struct EeExitHandlerRegistration
     {
@@ -433,6 +505,30 @@ public:
     {
         return Ps2IsSpecialAddress(addr);
     }
+    // [legendia] The scratchpad (16 KB at 0x70000000) is plain fast memory with no side effects: the generated code
+    // reads and writes it directly (an aligned access in the direct range; mirrors and misaligned ones still take the
+    // runtime path, which raises the address errors). It went through Load/Store, translateAddress and bounds checks.
+    static inline bool isScratchpadFast(uint32_t addr, uint32_t size)
+    {
+        return (addr - 0x70000000u) < 0x4000u && (addr & (size - 1u)) == 0u;
+    }
+    inline uint8_t *scratchpadAt(uint32_t addr) { return m_memory.getScratchpad() + (addr - 0x70000000u); }
+    // Store32 drains completed DMAC causes after the store; the scratchpad path does the same when any are waiting.
+    // [legendia] The same with the generated code's block cycles passed in and out (gpr_localizer.cpp keeps them in a
+    // local): the handlers that run are guest code that charges cycles too.
+    inline uint64_t drainCompletedDmacIfPendingCycles(uint8_t *rdram, uint64_t blockCycles)
+    {
+        if (!m_memory.hasCompletedDmacCauses())
+            return blockCycles;
+        m_eeBlockCycles = blockCycles;
+        drainCompletedDmacHandlers(rdram);
+        return m_eeBlockCycles;
+    }
+    inline void drainCompletedDmacIfPending(uint8_t *rdram)
+    {
+        if (m_memory.hasCompletedDmacCauses())
+            drainCompletedDmacHandlers(rdram);
+    }
 
 public:
     inline R5900Context &cpu() { return m_cpuContext; }
@@ -441,8 +537,15 @@ public:
     inline PS2Memory &memory() { return m_memory; }
     inline const PS2Memory &memory() const { return m_memory; }
 
-    inline GS &gs() { return m_gs; }
+    // [legendia] EE-side access to the GS waits for the feed thread (PS2Memory::syncFeed); the host presentation and
+    // the debug panel use gsUnsynced() (they read under the GS's own lock and are not guest-visible).
+    inline GS &gs()
+    {
+        m_memory.syncFeed(PS2Memory::FeedSync::Gs);
+        return m_gs;
+    }
     inline const GS &gs() const { return m_gs; }
+    inline GS &gsUnsynced() { return m_gs; }
     inline GifArbiter &gifArbiter() { return m_gifArbiter; }
     inline const GifArbiter &gifArbiter() const { return m_gifArbiter; }
     inline VU1Interpreter &vu0() { return m_vu0; }
@@ -484,8 +587,26 @@ private:
     [[nodiscard]] bool canBindIopRpc(uint32_t sid) const noexcept;
     [[nodiscard]] ps2x::iop::RpcResult handleIopRpc(uint8_t *rdram, R5900Context *ctx, ps2x::iop::RpcRequest request);
     void notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer);
-    void advanceIopEeCycles(uint64_t eeCycles) noexcept;
+    void advanceIopEeCycles(uint64_t eeCycles, bool eeIdle = false) noexcept;
+    uint64_t takeIopRunAheadEeCycles() noexcept; // [legendia] see IopSubsystem::takeRunAheadEeCycles
+    bool iopSifBusy() const noexcept;            // [legendia] see IopSubsystem::sifBusy
+    uint64_t m_iopRebootPendingCycles = 0u;
     void resetIop();
+
+public:
+    // [legendia] The IOP on its own thread (PS2X_IOP_THREAD=1, ps2_runtime.cpp "IOP thread"). Each batch the EE hands
+    // over runs there while the EE runs on; what it sends to the EE (SIF0, SIF registers, the run-ahead time) is applied
+    // on the EE thread at the next sync point: the next batch, or any EE call into the IOP (iopSync, which waits for
+    // the batch in flight first). Off: the IOP runs inside the EE thread at each batch, as before.
+    void iopSync() const noexcept;
+    // Waits for the batch in flight only (the IOP's state is then exact); its effects stay queued for the next sync.
+    void iopQuiesce() const noexcept;
+    [[nodiscard]] bool iopThreaded() const noexcept { return m_iopWorker != nullptr; }
+    // The vblank the IOP sees (pad replay/recording, the RTC): the EE's at the start of the batch it runs.
+    [[nodiscard]] uint64_t iopViewVSyncTick() const noexcept;
+    struct IopWorker;
+
+private:
 
     friend class PS2IopTransport;
     friend class EeScheduler;
@@ -496,12 +617,16 @@ private:
     GS m_gs;
     std::unique_ptr<PS2IopHostAdapter> m_iopHost;
     std::unique_ptr<ps2x::iop::IopSubsystem> m_iopSubsystem;
+    std::unique_ptr<IopWorker> m_iopWorker; // [legendia] see iopSync
+    void runIopBatch(uint64_t eeCycles) noexcept;
     PS2AudioBackend m_audioBackend;
     PSPadBackend m_padBackend;
     PS2RomDevice m_romDevice;
     PS2Vfs m_vfs;
     VU1Interpreter m_vu0{VU1Interpreter::Unit::VU0};
     VU1Interpreter m_vu1{VU1Interpreter::Unit::VU1};
+    std::unique_ptr<VU1Interpreter> m_vu1Shadow; // [legendia] frame interpolation (legendia/frame_interpolation.h)
+    void runVu1Shadow(uint32_t startPC, uint32_t top, uint32_t itop, bool resume);
     R5900Context m_cpuContext;
     std::unique_ptr<EeScheduler> m_eeScheduler;
     mutable std::mutex m_eeKernelStateMutex;
@@ -516,6 +641,10 @@ private:
     uint32_t m_guestHeapLimit = PS2_RAM_SIZE;
     uint32_t m_guestHeapSuggestedBase = 0x00100000u;
     bool m_guestHeapConfigured = false;
+    // [legendia] The game's heap as SetupHeap set it (m_guestHeap* is the runtime's own allocator region).
+    uint32_t m_gameHeapBase = 0x00100000u;
+    uint32_t m_gameHeapLimit = 0x01F00000u;
+    bool m_gameHeapConfigured = false;
     uint32_t m_asyncCallbackStackFloor = 0x01F00000u;
     uint32_t m_asyncCallbackStackTop = PS2_RAM_SIZE;
 
@@ -553,5 +682,9 @@ extern const uint32_t g_ps2RecompiledFunctionTableBase;
 extern const uint32_t g_ps2RecompiledFunctionTableEnd;
 extern const uint32_t g_ps2RecompiledFunctionTableSlotCount;
 extern PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[];
+
+
+// [legendia] PS2Runtime::callDirect is defined at the end of ee_scheduler.h (it needs the complete EeScheduler).
+#include "runtime/ee_scheduler.h"
 
 #endif // PS2_RUNTIME_H

@@ -18,6 +18,11 @@
 #include <condition_variable>
 #include <functional>
 #include <thread>
+#include <deque>
+#include <iterator>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -25,7 +30,92 @@
 #include <iostream>
 #include <stdexcept>
 
+// [legendia] debug: PS2X_GS_PRIM_STATS=1 collects a histogram of drawn primitives; dumped by the present loop.
+#include <map>
+#include <mutex>
+std::atomic<uint64_t> g_legendiaFrame{0};
+thread_local bool g_gsGenericOnly = false; // [legendia] PS2X_GS_VERIFY's reference draws take no fast path // [legendia] debug: presented frame as of the latest stats dump (every 60)
+namespace
+{
+    std::mutex g_primStatsMutex;
+    std::map<std::string, uint64_t> g_primStats;
+    std::atomic<uint64_t> g_primStatsFrame{0}; // [legendia] presented frame, as of the latest stats dump
+    bool primStatsEnabled()
+    {
+        static const bool enabled = []()
+        {
+            const char *v = std::getenv("PS2X_GS_PRIM_STATS");
+            return v && v[0] != '\0' && v[0] != '0';
+        }();
+        // [legendia] PS2X_GS_PRIM_STATS_FROM=<frame>: count only from that presented frame on, so the slower
+        // counting does not change the game's timing before it.
+        static const uint64_t from = []()
+        {
+            const char *v = std::getenv("PS2X_GS_PRIM_STATS_FROM");
+            return v ? static_cast<uint64_t>(std::strtoull(v, nullptr, 10)) : 0ull;
+        }();
+        return enabled && g_primStatsFrame.load(std::memory_order_relaxed) >= from;
+    }
+}
+
+// [legendia] Whether PS2X_GS_PRIM_STATS is set at all: the callers in hot paths test it before calling.
+bool g_legendiaPrimStats = []()
+{
+    const char *v = std::getenv("PS2X_GS_PRIM_STATS");
+    return v && v[0] != '\0' && v[0] != '0';
+}();
+
+void legendiaCountDmaStart(uint32_t channelBase, uint32_t chcr, uint32_t qwc)
+{
+    if (!primStatsEnabled())
+        return;
+    char key[96];
+    std::snprintf(key, sizeof(key), "DMA ch=0x%08x mode=%u%s", channelBase, (chcr >> 2) & 3u, qwc ? "" : " qwc=0");
+    std::lock_guard<std::mutex> lock(g_primStatsMutex);
+    ++g_primStats[key];
+}
+
+void legendiaCountEvent(const char *kind, uint32_t value)
+{
+    if (!primStatsEnabled())
+        return;
+    char key[96];
+    std::snprintf(key, sizeof(key), "%s 0x%x", kind, value);
+    std::lock_guard<std::mutex> lock(g_primStatsMutex);
+    ++g_primStats[key];
+}
+
+void legendiaDumpGsPrimStats(uint64_t frame)
+{
+    g_primStatsFrame.store(frame, std::memory_order_relaxed);
+    g_legendiaFrame.store(frame, std::memory_order_relaxed);
+    if (!primStatsEnabled())
+        return;
+    std::lock_guard<std::mutex> lock(g_primStatsMutex);
+    std::cout << "[gs:stats] frame=" << frame << " kinds=" << g_primStats.size() << std::endl;
+    for (const auto &[key, count] : g_primStats)
+        std::cout << "  " << count << " x " << key << std::endl;
+    g_primStats.clear();
+}
+
+
 using namespace GSInternal;
+
+namespace
+{
+    // [legendia] The copy-sprite path's texel reads, with the swizzle and the cache lookup inlined into it.
+    template <GSMem::PixelStorageMode Psm, const auto &Table>
+    __attribute__((always_inline, flatten)) inline u32 readTexelInline(GSMem::TexturePageCache *cache, const uint8_t *data, u32 bp, u32 bw, u32 x, u32 y)
+    {
+        return static_cast<u32>(GSMem::PixelStorageTraits<Psm>::Read(Table, data, bp, bw, x, y, cache));
+    }
+}
+
+// [legendia] /fp:fast (with /arch:AVX2) lets the compiler fuse multiply-adds and reassociate float arithmetic
+// differently at each inlined copy, so the same interpolation rounded differently in a batched span (or band) than
+// pixel by pixel, and a batch drew other pixels depending on which path took it. The rasterizer keeps the source's
+// rounding: no fusing, no reassociation (the other fast-math freedoms stay).
+#pragma float_control(precise, on)
 
 namespace
 {
@@ -67,6 +157,11 @@ namespace
         std::atomic<uint64_t> batchPrims[3]{};
         std::atomic<uint64_t> batchPixels[3]{};
         std::atomic<uint64_t> alonePrims{};
+        std::atomic<uint64_t> lazyTexflush{}; // [legendia]
+        std::atomic<uint64_t> drains[8]{};    // [legendia] serial queue events (see the names in printGsStatsIfDue)
+        std::atomic<uint64_t> runnerNs[8]{};  // [legendia] serial runner time by job kind
+        std::atomic<uint64_t> runnerJobs[8]{};
+        std::atomic<uint64_t> runnerPrims[8]{};
         std::atomic<uint64_t> trackStart[2]{}; // a primitive sampling its own target, or a page queued ones draw
         std::atomic<uint32_t> trackSample[7]{};
         std::atomic<uint64_t> flushes[16]{};
@@ -101,10 +196,10 @@ namespace
             return;
         s.last = now;
         const double perSec = 1.0 / seconds;
-        std::fprintf(stderr, "[gsstats] prims/s point=%.0f line=%.0f tri=%.0f tristrip=%.0f trifan=%.0f sprite=%.0f textured=%.0f alone=%.0f\n",
+        std::fprintf(stderr, "[gsstats] prims/s point=%.0f line=%.0f tri=%.0f tristrip=%.0f trifan=%.0f sprite=%.0f textured=%.0f alone=%.0f lazyTexflush=%.0f\n",
                      take(s.prims[0]) * perSec, (take(s.prims[1]) + take(s.prims[2])) * perSec, take(s.prims[3]) * perSec,
                      take(s.prims[4]) * perSec, take(s.prims[5]) * perSec, take(s.prims[6]) * perSec, take(s.texturedPrims) * perSec,
-                     take(s.alonePrims) * perSec);
+                     take(s.alonePrims) * perSec, take(s.lazyTexflush) * perSec);
         const char *batchNames[3] = {"tracked", "untracked", "serial"};
         for (int i = 0; i < 3; ++i)
         {
@@ -122,6 +217,24 @@ namespace
                 flushes += " " + std::string(kFlushNames[i]) + "=" + std::to_string(static_cast<uint64_t>(count * perSec));
         }
         std::fprintf(stderr, "[gsstats] flushes/s%s\n", flushes.c_str());
+        {
+            const char *drainNames[8] = {"clutDrainPending", "clutDrainInflight", "clutDrainNoQueue", "clutWritten", "clutStale", "clutEarly", "clutQueued", "texflushQueued"};
+            std::string drains;
+            for (int i = 0; i < 8; ++i)
+                drains += " " + std::string(drainNames[i]) + "=" + std::to_string(static_cast<uint64_t>(take(s.drains[i]) * perSec));
+            std::fprintf(stderr, "[gsstats] serial queue/s%s\n", drains.c_str());
+            const char *jobNames[8] = {"batchSpan", "batchPixel", "aloneRun", "bands", "bandsSerial", "transfer", "capture", "clut"};
+            std::string runner;
+            for (int i = 0; i < 8; ++i)
+            {
+                char item[96];
+                const uint64_t jobs = take(s.runnerJobs[i]);
+                std::snprintf(item, sizeof(item), " %s=%.1f%%(%.0f/s,%.0fp)", jobNames[i], take(s.runnerNs[i]) * 1e-9 * perSec * 100.0,
+                              jobs * perSec, jobs ? double(take(s.runnerPrims[i])) / jobs : 0.0);
+                runner += item;
+            }
+            std::fprintf(stderr, "[gsstats] runner%s\n", runner.c_str());
+        }
         std::fprintf(stderr, "[gsstats] tracked starts/s self=%.1f cross=%.1f; last: fbp=%u fpsm=0x%x zbp=%u zpsm=0x%x tbp0=%u tpsm=0x%x prim=%u\n",
                      take(s.trackStart[0]) * perSec, take(s.trackStart[1]) * perSec, s.trackSample[0].load(), s.trackSample[1].load(),
                      s.trackSample[2].load(), s.trackSample[3].load(), s.trackSample[4].load(), s.trackSample[5].load(), s.trackSample[6].load());
@@ -137,6 +250,24 @@ namespace
             times += item;
         }
         std::fprintf(stderr, "[gsstats] gs-thread time%s\n", times.c_str());
+    }
+
+    // [legendia] State of PS2X_GS_VERIFY (see BeginBatchVerifyUnlocked); used under the backend mutex.
+    struct BatchVerify
+    {
+        bool enabled = std::getenv("PS2X_GS_VERIFY") != nullptr;
+        bool pending = false;
+        int kind = 0;
+        size_t prims = 0;
+        GSPrimitiveBatch first{};
+        std::vector<uint8_t> before, ref;
+        GSMem::TexturePageCache cacheBefore, cacheRef;
+        uint64_t checked[3] = {}, checkedPrims[3] = {}, mismatches[3] = {};
+    };
+    BatchVerify &batchVerify()
+    {
+        static BatchVerify v;
+        return v;
     }
 
     // Adds wall time to one category while in scope, excluding nested timers so categories sum to the total.
@@ -299,6 +430,31 @@ namespace
         return span;
     }
 
+    // [legendia] The texels a primitive can sample along one axis: the range of wrapTextureCoordinate for any input.
+    // Region modes used to count as 0..1023, which made PSMT8 conversion sprites whose region lies far from their
+    // target look as if they read it (and drew them alone).
+    void textureAxisRange(uint64_t clamp, bool vAxis, uint32_t size, uint32_t &lo, uint32_t &hi)
+    {
+        const uint32_t mode = static_cast<uint32_t>(clamp >> (vAxis ? 2u : 0u)) & 0x3u;
+        const uint32_t regionMin = static_cast<uint32_t>(clamp >> (vAxis ? 24u : 4u)) & 0x3FFu;
+        const uint32_t regionMax = static_cast<uint32_t>(clamp >> (vAxis ? 34u : 14u)) & 0x3FFu;
+        switch (mode)
+        {
+        case 2: // REGION_CLAMP: min(max(c, min), max)
+            lo = std::min(regionMin, regionMax);
+            hi = regionMax;
+            break;
+        case 3: // REGION_REPEAT: (c & umsk) | ufix
+            lo = regionMax;
+            hi = regionMin | regionMax;
+            break;
+        default: // REPEAT, CLAMP
+            lo = 0u;
+            hi = std::max<uint32_t>(size, 1u) - 1u;
+            break;
+        }
+    }
+
     bool spanHasPage(const PageSpan &span, uint32_t page)
     {
         return ((page + kVramPageCount - span.first) % kVramPageCount) < span.count;
@@ -450,7 +606,8 @@ namespace
         uint8_t a;
     };
 
-    TextureCombineResult combineTexture(const GSTex0Reg &tex,
+    // [legendia] Inlined: called once per textured pixel.
+    __attribute__((always_inline)) inline TextureCombineResult combineTexture(const GSTex0Reg &tex,
                                         uint8_t vr,
                                         uint8_t vg,
                                         uint8_t vb,
@@ -521,7 +678,9 @@ namespace
     {
         const float top = static_cast<float>(c00) + (static_cast<float>(c10) - static_cast<float>(c00)) * fx;
         const float bottom = static_cast<float>(c01) + (static_cast<float>(c11) - static_cast<float>(c01)) * fx;
-        return clampU8(static_cast<int>(std::lround(top + (bottom - top) * fy)));
+        // [legendia] lround is a library call per channel and texel; after the clamp, adding a half in double and
+        // truncating gives the same byte for every input (values below -0.5 clamp to 0 either way).
+        return clampU8(static_cast<int>(static_cast<double>(top + (bottom - top) * fy) + 0.5));
     }
 
     // lerpChannel for all four channels at once. Only for weights in [0, 1], where every intermediate stays
@@ -544,6 +703,26 @@ namespace
         const uint32x4_t rounded = vreinterpretq_u32_s32(vcvtaq_s32_f32(vfmaq_n_f32(top, vsubq_f32(bottom, top), fy)));
         const uint8x8_t packed = vmovn_u16(vcombine_u16(vmovn_u32(rounded), vdup_n_u16(0)));
         return vget_lane_u32(vreinterpret_u32_u8(packed), 0);
+#elif defined(__AVX2__)
+        // [legendia] The four channels of lerpChannel side by side, with its exact operations in its order: float
+        // sub, mul, add (no fusing), the sum widened to double plus 0.5 and truncated, then clamped to 0..255 by the
+        // saturating packs. Same bytes as the scalar loop below.
+        auto channels = [](uint32_t texel)
+        {
+            return _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(texel))));
+        };
+        const __m128 f00 = channels(c00);
+        const __m128 f10 = channels(c10);
+        const __m128 f01 = channels(c01);
+        const __m128 f11 = channels(c11);
+        const __m128 vfx = _mm_set1_ps(fx);
+        const __m128 vfy = _mm_set1_ps(fy);
+        const __m128 top = _mm_add_ps(f00, _mm_mul_ps(_mm_sub_ps(f10, f00), vfx));
+        const __m128 bottom = _mm_add_ps(f01, _mm_mul_ps(_mm_sub_ps(f11, f01), vfx));
+        const __m128 value = _mm_add_ps(top, _mm_mul_ps(_mm_sub_ps(bottom, top), vfy));
+        const __m128i rounded = _mm256_cvttpd_epi32(_mm256_add_pd(_mm256_cvtps_pd(value), _mm256_set1_pd(0.5)));
+        const __m128i packed = _mm_packus_epi16(_mm_packs_epi32(rounded, rounded), _mm_setzero_si128());
+        return static_cast<uint32_t>(_mm_cvtsi128_si32(packed));
 #else
         uint32_t out = 0u;
         for (uint32_t shift = 0; shift < 32u; shift += 8u)
@@ -769,6 +948,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_stop = true;
+            m_stopFlag.store(true, std::memory_order_relaxed);
         }
         m_start.notify_all();
         for (std::thread &thread : m_threads)
@@ -781,21 +961,30 @@ public:
     // calling thread so the caller helps with whatever is left instead of waiting.
     void start(const std::function<void(uint32_t)> *job)
     {
+        bool sleepers = false;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            m_job = job;
-            m_remaining = m_participants - 1u;
-            ++m_generation;
+            m_job.store(job, std::memory_order_relaxed);
+            m_remaining.store(m_participants - 1u, std::memory_order_relaxed);
+            m_generation.fetch_add(1u, std::memory_order_release);
+            sleepers = m_sleepers != 0u;
         }
-        m_start.notify_all();
+        // [legendia] Workers spin a while after each job (see loop): only sleeping ones need the (system call) wake.
+        if (sleepers)
+            m_start.notify_all();
     }
 
     void finish()
     {
-        (*m_job)(0u);
-        std::unique_lock<std::mutex> lock(m_mutex);
-        m_done.wait(lock, [this]() { return m_remaining == 0u; });
-        m_job = nullptr;
+        (*m_job.load(std::memory_order_relaxed))(0u);
+        for (uint32_t spins = 0; spins < spinLimit() && m_remaining.load(std::memory_order_acquire) != 0u; ++spins)
+            _mm_pause();
+        if (m_remaining.load(std::memory_order_acquire) != 0u)
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_done.wait(lock, [this]() { return m_remaining.load(std::memory_order_acquire) == 0u; });
+        }
+        m_job.store(nullptr, std::memory_order_relaxed);
     }
 
     // Runs band(i) for i in [0, bands), each once, with every participant taking the next band as it
@@ -814,39 +1003,54 @@ public:
     // Runs job(i) for every participant; the caller is participant 0.
     void run(const std::function<void(uint32_t)> &job)
     {
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            m_job = &job;
-            m_remaining = m_participants - 1u;
-            ++m_generation;
-        }
-        m_start.notify_all();
-        job(0u);
-        std::unique_lock<std::mutex> lock(m_mutex);
-        m_done.wait(lock, [this]() { return m_remaining == 0u; });
-        m_job = nullptr;
+        start(&job);
+        finish();
     }
 
 private:
+    // [legendia] PS2X_GS_SPIN_US (default 50): how long a worker spins for the next job before sleeping, and the
+    // caller for the workers in finish(). Small batches on the bands paid a system-call wake and wait each.
+    static uint32_t spinLimit()
+    {
+        static const uint32_t limit = []()
+        {
+            const char *v = std::getenv("PS2X_GS_SPIN_US");
+            const uint32_t us = v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 50u;
+            return us * 30u; // ~30 pause instructions per microsecond
+        }();
+        return limit;
+    }
+
     void loop(uint32_t index)
     {
         uint64_t seen = 0;
         for (;;)
         {
             const std::function<void(uint32_t)> *job = nullptr;
+            for (uint32_t spins = 0; spins < spinLimit(); ++spins)
+            {
+                if (m_generation.load(std::memory_order_acquire) != seen || m_stopFlag.load(std::memory_order_relaxed))
+                    break;
+                _mm_pause();
+            }
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
-                m_start.wait(lock, [&]() { return m_stop || m_generation != seen; });
+                if (m_generation.load(std::memory_order_acquire) == seen && !m_stop)
+                {
+                    ++m_sleepers;
+                    m_start.wait(lock, [&]() { return m_stop || m_generation.load(std::memory_order_acquire) != seen; });
+                    --m_sleepers;
+                }
                 if (m_stop)
                     return;
-                seen = m_generation;
-                job = m_job;
+                seen = m_generation.load(std::memory_order_acquire);
+                job = m_job.load(std::memory_order_relaxed);
             }
             (*job)(index);
+            if (m_remaining.fetch_sub(1u, std::memory_order_acq_rel) == 1u)
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
-                if (--m_remaining == 0u)
-                    m_done.notify_one();
+                m_done.notify_one();
             }
         }
     }
@@ -856,10 +1060,12 @@ private:
     std::mutex m_mutex;
     std::condition_variable m_start;
     std::condition_variable m_done;
-    const std::function<void(uint32_t)> *m_job = nullptr;
-    uint64_t m_generation = 0;
-    uint32_t m_remaining = 0;
+    std::atomic<const std::function<void(uint32_t)> *> m_job{nullptr};
+    std::atomic<uint64_t> m_generation{0};
+    std::atomic<uint32_t> m_remaining{0};
+    uint32_t m_sleepers = 0; // m_mutex
     bool m_stop = false;
+    std::atomic<bool> m_stopFlag{false};
 };
 
 namespace
@@ -885,7 +1091,12 @@ namespace
     constexpr uint32_t kBandsPerWorker = 32u;
     constexpr uint64_t kMaxPendingPixels = 1u << 22u;
     // Below this, waking the workers costs more than drawing the batch on the calling thread.
-    constexpr uint64_t kMinParallelPixels = 16384u;
+    // [legendia] PS2X_GS_MIN_PAR_PX overrides the smallest batch drawn by the bands (default 16384 pixels).
+    const uint64_t kMinParallelPixels = []()
+    {
+        const char *v = std::getenv("PS2X_GS_MIN_PAR_PX");
+        return v ? static_cast<uint64_t>(std::strtoull(v, nullptr, 10)) : 16384ull;
+    }();
 
     // T8H/T4HL/T4HH texels are the top byte of 32-bit words, which RGB24/Z24 writes never change, so such a
     // texture can share pages with a 24-bit colour or depth buffer without depending on what is drawn.
@@ -901,7 +1112,7 @@ namespace
 
     // The pages of a span as a mask. Queueing tests and marks several spans of a whole frame per primitive,
     // which bit by bit cost the GS thread more than 5% of its time in 3D scenes.
-    std::bitset<512> spanMask(const PageSpan &span)
+    std::bitset<512> buildSpanMask(const PageSpan &span)
     {
         std::bitset<512> mask;
         if (span.count == 0u)
@@ -915,13 +1126,54 @@ namespace
         return (mask << span.first) | (mask >> (512u - span.first));
     }
 
+    // [legendia] Consecutive primitives use the same few spans (the whole render target, its depth buffer);
+    // remember the last masks built instead of shifting 512 bits again each time.
+    const std::bitset<512> &spanMask(const PageSpan &span)
+    {
+        struct Entry
+        {
+            uint32_t first = 0xFFFFFFFFu;
+            uint32_t count = 0u;
+            std::bitset<512> mask;
+        };
+        thread_local std::array<Entry, 4> cache;
+        thread_local uint32_t next = 0u;
+        for (Entry &entry : cache)
+        {
+            if (entry.first == span.first && entry.count == span.count)
+                return entry.mask;
+        }
+        Entry &entry = cache[next];
+        next = (next + 1u) & 3u;
+        entry.first = span.first;
+        entry.count = span.count;
+        entry.mask = buildSpanMask(span);
+        return entry.mask;
+    }
+
+    // [legendia] Most spans cover a page or two; touching those bits directly skips building a 512-bit mask.
+    constexpr uint32_t kDirectSpanPages = 16u;
+
     void markPages(std::bitset<512> &pages, const PageSpan &span)
     {
+        if (span.count <= kDirectSpanPages)
+        {
+            for (uint32_t i = 0; i < span.count; ++i)
+                pages.set((span.first + i) & 511u);
+            return;
+        }
         pages |= spanMask(span);
     }
 
     bool anyPage(const std::bitset<512> &pages, const PageSpan &span)
     {
+        if (span.count <= kDirectSpanPages)
+        {
+            for (uint32_t i = 0; i < span.count; ++i)
+                if (pages.test((span.first + i) & 511u))
+                    return true;
+            return false;
+        }
         return (pages & spanMask(span)).any();
     }
 
@@ -989,6 +1241,189 @@ namespace
         }
     }
 }
+
+// [legendia] One thread that draws serial jobs (serial batches, runs of primitives drawn alone, and the cache effects
+// of TEXFLUSH and palette loads between them) in order, while the GS thread queues the next commands. Same rule as
+// for the bands: whatever touches VRAM or the texture cache drains the queue first (WaitInFlightUnlocked). drain()
+// also runs jobs the thread has not claimed yet on the caller, so waiting never costs more than drawing them there.
+// The thread spins briefly between jobs, as they come every few tens of microseconds.
+class GSCpuBackend::SerialRunner
+{
+public:
+    explicit SerialRunner(std::function<void(SerialJob &)> run)
+        : m_run(std::move(run)), m_thread([this]() { loop(); })
+    {
+    }
+
+    ~SerialRunner()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stop.store(true, std::memory_order_seq_cst);
+        }
+        m_wake.notify_one();
+        m_thread.join();
+    }
+
+    void push(SerialJob &&job)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            // [legendia] An upload continuing the upload queued last, which the runner has not taken yet (claim holds
+            // this lock), joins it: the same bytes go through the same transfer in the same order. The palette
+            // effect sends its data as 128 uploads of 8 bytes each, ~13,000 jobs per second.
+            if (job.transferKind == 2u && !m_jobs.empty() && m_jobs.back().transferKind == 2u &&
+                m_next.load(std::memory_order_relaxed) < m_base + m_jobs.size() && m_jobs.back().data.size() < (1u << 20))
+            {
+                std::vector<uint8_t> &data = m_jobs.back().data;
+                data.insert(data.end(), job.data.begin(), job.data.end());
+                return;
+            }
+            m_jobs.push_back(std::move(job));
+            m_pushed.store(m_base + m_jobs.size(), std::memory_order_seq_cst);
+        }
+        if (m_sleeping.load(std::memory_order_seq_cst))
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_wake.notify_one();
+        }
+    }
+
+    // [legendia] Back-pressure: with more than maxBacklog jobs not yet drawn, the caller draws (or waits for) jobs
+    // until the backlog is down to that. Without it the queue could grow by seconds of work, and the next drain
+    // (holding the backend lock) stalled the EE and presentation for that long.
+    void throttle(size_t maxBacklog)
+    {
+        for (uint32_t spins = 0;
+             m_pushed.load(std::memory_order_acquire) - m_done.load(std::memory_order_acquire) > maxBacklog;)
+        {
+            if (SerialJob *job = claim())
+            {
+                m_run(*job);
+                m_done.fetch_add(1u, std::memory_order_acq_rel);
+                spins = 0;
+                continue;
+            }
+            if (++spins < 4096u)
+                pause();
+            else
+                std::this_thread::yield();
+        }
+    }
+
+    // True when every queued job has been drawn.
+    bool idle() const
+    {
+        return m_done.load(std::memory_order_acquire) == m_pushed.load(std::memory_order_acquire);
+    }
+
+    // Runs or waits for every queued job; afterwards the queue is empty and the thread idle.
+    void drain()
+    {
+        for (uint32_t spins = 0;;)
+        {
+            SerialJob *job = claim();
+            if (job)
+            {
+                m_run(*job);
+                m_done.fetch_add(1u, std::memory_order_acq_rel);
+                spins = 0;
+                continue;
+            }
+            if (m_done.load(std::memory_order_acquire) == m_pushed.load(std::memory_order_acquire))
+                break;
+            if (++spins < 4096u)
+                pause();
+            else
+                std::this_thread::yield();
+        }
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_jobs.clear();
+        m_base = 0u;
+        m_next = 0u;
+        m_pushed.store(0u, std::memory_order_seq_cst);
+        m_done.store(0u, std::memory_order_seq_cst);
+    }
+
+private:
+    static void pause()
+    {
+#if defined(_M_X64) || defined(__x86_64__)
+        _mm_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
+
+    SerialJob *claim()
+    {
+        if (m_pushed.load(std::memory_order_acquire) == m_next.load(std::memory_order_acquire))
+            return nullptr;
+        // [legendia] Only the job after the last finished one can be taken: while another thread draws, the waiting
+        // threads (the runner and the GS thread in throttle) no longer take the lock on every spin.
+        if (m_done.load(std::memory_order_acquire) != m_next.load(std::memory_order_acquire))
+            return nullptr;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const size_t next = m_next.load(std::memory_order_relaxed);
+        if (next >= m_base + m_jobs.size())
+            return nullptr;
+        // Jobs run strictly one after another: the next one is claimed only once the previous one is done.
+        if (m_done.load(std::memory_order_acquire) != next)
+            return nullptr;
+        // [legendia] Drawn jobs are released here, by the thread that draws the next one, instead of at the next
+        // drain: between drains the queue otherwise kept every job (primitives, upload data) and grew by ~100 MB/s,
+        // and the drain that finally freed them stalled for minutes. Every job before `next` is done (m_done) and no
+        // longer referenced; popping the front leaves the references to later jobs valid.
+        while (m_base < next)
+        {
+            m_jobs.pop_front();
+            ++m_base;
+        }
+        m_next.store(next + 1u, std::memory_order_release);
+        return &m_jobs[next - m_base];
+    }
+
+    void loop()
+    {
+        ThreadNaming::SetCurrentThreadName("GSSerial");
+        for (uint32_t spins = 0;;)
+        {
+            if (SerialJob *job = claim())
+            {
+                m_run(*job);
+                m_done.fetch_add(1u, std::memory_order_acq_rel);
+                spins = 0;
+                continue;
+            }
+            if (m_stop.load(std::memory_order_acquire))
+                return;
+            if (++spins < 4096u)
+            {
+                pause();
+                continue;
+            }
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_sleeping.store(true, std::memory_order_seq_cst);
+            m_wake.wait(lock, [this]()
+                        { return m_stop.load(std::memory_order_seq_cst) ||
+                                 m_pushed.load(std::memory_order_seq_cst) != m_next.load(std::memory_order_seq_cst); });
+            m_sleeping.store(false, std::memory_order_seq_cst);
+            spins = 0;
+        }
+    }
+
+    std::function<void(SerialJob &)> m_run;
+    std::deque<SerialJob> m_jobs; // references stay valid while jobs are appended
+    size_t m_base = 0u;           // [legendia] jobs released from the front (m_jobs[0] is job number m_base); m_mutex
+    std::atomic<size_t> m_pushed{0u};
+    std::atomic<size_t> m_next{0u};
+    std::atomic<size_t> m_done{0u};
+    std::atomic<bool> m_sleeping{false};
+    std::atomic<bool> m_stop{false};
+    std::mutex m_mutex;
+    std::condition_variable m_wake;
+    std::thread m_thread;
+};
 
 void GSCpuBackend::BalanceRows(const RowWeights &weights, uint32_t participants, std::vector<RowRange> &ranges)
 {
@@ -1058,18 +1493,217 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
 {
     const GSDrawState &state = batch.state;
     const auto &ctx = state.context;
+    {
+        // [legendia] debug: PS2X_GS_SKIP="tok,tok;tok,..." drops primitives whose state key contains every token of
+        // one ';'-separated group, e.g. "fbp=224 ,tbp0=14848 " (keys: "type=6 tme=1 abe=1 fbp=224 tbp0=14848 tpsm=0x14
+        // alpha=0x44 test=0x50000 fbmsk=0x0 "). Used to find which pass causes an artefact.
+        static const std::vector<std::vector<std::string>> s_skip = []()
+        {
+            std::vector<std::vector<std::string>> groups;
+            const char *v = std::getenv("PS2X_GS_SKIP");
+            std::string str = v ? v : "";
+            size_t start = 0;
+            while (start < str.size())
+            {
+                size_t semi = str.find(';', start);
+                std::string group = str.substr(start, semi == std::string::npos ? std::string::npos : semi - start);
+                std::vector<std::string> toks;
+                size_t p = 0;
+                while (p < group.size())
+                {
+                    size_t c = group.find(',', p);
+                    toks.push_back(group.substr(p, c == std::string::npos ? std::string::npos : c - p));
+                    if (c == std::string::npos)
+                        break;
+                    p = c + 1;
+                }
+                groups.push_back(toks);
+                if (semi == std::string::npos)
+                    break;
+                start = semi + 1;
+            }
+            return groups;
+        }();
+        if (!s_skip.empty())
+        {
+            char key[256];
+            std::snprintf(key, sizeof(key), "type=%u tme=%u abe=%u fbp=%u tbp0=%u tpsm=0x%x alpha=0x%llx test=0x%llx fbmsk=0x%x ",
+                          static_cast<unsigned>(state.prim.type), static_cast<unsigned>(state.prim.tme), static_cast<unsigned>(state.prim.abe),
+                          static_cast<unsigned>(ctx.frame.fbp), static_cast<unsigned>(ctx.tex0.tbp0), static_cast<unsigned>(ctx.tex0.psm),
+                          static_cast<unsigned long long>(ctx.alpha), static_cast<unsigned long long>(ctx.test), static_cast<unsigned>(ctx.frame.fbmsk));
+            for (const auto &group : s_skip)
+            {
+                bool all = !group.empty();
+                for (const auto &tok : group)
+                    if (std::strstr(key, tok.c_str()) == nullptr)
+                        all = false;
+                if (all)
+                    return;
+            }
+        }
+    }
+    if (primStatsEnabled())
+    {
+        // [legendia] debug: PS2X_GS_PRIM_STATS also counts primitives by full draw state ("PRIM ...").
+        static const bool s_stateStats = std::getenv("PS2X_GS_STATE_STATS") != nullptr;
+        if (s_stateStats)
+        {
+            char key[256];
+            std::snprintf(key, sizeof(key), "PRIM type=%u tme=%u abe=%u fst=%u fbp=%u fpsm=0x%x fbmsk=0x%x zbp=%u zpsm=0x%x zmsk=%u test=0x%llx alpha=0x%llx tbp0=%u tpsm=0x%x fba=%u",
+                          static_cast<unsigned>(state.prim.type), static_cast<unsigned>(state.prim.tme), static_cast<unsigned>(state.prim.abe),
+                          static_cast<unsigned>(state.prim.fst), static_cast<unsigned>(ctx.frame.fbp), static_cast<unsigned>(ctx.frame.psm),
+                          static_cast<unsigned>(ctx.frame.fbmsk), static_cast<unsigned>(ctx.zbuf.zbp), static_cast<unsigned>(ctx.zbuf.psm),
+                          static_cast<unsigned>(ctx.zbuf.zmask), static_cast<unsigned long long>(ctx.test), static_cast<unsigned long long>(ctx.alpha),
+                          static_cast<unsigned>(ctx.tex0.tbp0), static_cast<unsigned>(ctx.tex0.psm), static_cast<unsigned>(ctx.fba));
+            std::lock_guard<std::mutex> lock(g_primStatsMutex);
+            ++g_primStats[key];
+            // Pixels (bounding box) by pixel-path state.
+            const PixelBounds pb = primitiveBounds(batch);
+            if (!pb.empty())
+            {
+                char pkey[256];
+                std::snprintf(pkey, sizeof(pkey), "PX type=%u tme=%u abe=%u fst=%u fpsm=0x%x fbmsk=0x%x zpsm=0x%x zmsk=%u test=0x%llx alpha=0x%llx tpsm=0x%x cpsm=0x%x tfx=%u tcc=%u filt=%u clamp=%u fba=%u fbp=%u",
+                              static_cast<unsigned>(state.prim.type), static_cast<unsigned>(state.prim.tme), static_cast<unsigned>(state.prim.abe),
+                              static_cast<unsigned>(state.prim.fst), static_cast<unsigned>(ctx.frame.psm), static_cast<unsigned>(ctx.frame.fbmsk),
+                              static_cast<unsigned>(ctx.zbuf.psm), static_cast<unsigned>(ctx.zbuf.zmask), static_cast<unsigned long long>(ctx.test),
+                              static_cast<unsigned long long>(ctx.alpha), static_cast<unsigned>(ctx.tex0.psm), static_cast<unsigned>(ctx.tex0.cpsm),
+                              static_cast<unsigned>(ctx.tex0.tfx), static_cast<unsigned>(ctx.tex0.tcc), state.linearFilter ? 1u : 0u,
+                              static_cast<unsigned>(ctx.clamp & 0xFu), static_cast<unsigned>(ctx.fba), static_cast<unsigned>(ctx.frame.fbp));
+                g_primStats[pkey] += static_cast<uint64_t>(pb.area());
+            }
+        }
+    }
+    {
+        // [legendia] debug: PS2X_GS_RECT_LOG=<frame>,<x0>,<y0>,<x1>,<y1>[,<n>] logs the first n (default 400) primitives
+        // from that presented frame on whose bounds (window coordinates) touch the rectangle: state, vertices, UVs.
+        struct RectLog
+        {
+            long frame = -1, x0 = 0, y0 = 0, x1 = 0, y1 = 0, n = 400;
+        };
+        static const RectLog s_rect = []()
+        {
+            RectLog r;
+            if (const char *v = std::getenv("PS2X_GS_RECT_LOG"))
+                std::sscanf(v, "%ld,%ld,%ld,%ld,%ld,%ld", &r.frame, &r.x0, &r.y0, &r.x1, &r.y1, &r.n);
+            return r;
+        }();
+        static long s_rectCount = 0;
+        if (s_rect.frame >= 0 && s_rectCount < s_rect.n &&
+            g_legendiaFrame.load(std::memory_order_relaxed) >= static_cast<uint64_t>(s_rect.frame) && batch.vertexCount > 0u)
+        {
+            const float ox = static_cast<float>(ctx.xyoffset.ofx) / 16.0f, oy = static_cast<float>(ctx.xyoffset.ofy) / 16.0f;
+            float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f;
+            for (uint32_t k = 0; k < batch.vertexCount; ++k)
+            {
+                bx0 = std::min(bx0, batch.vertices[k].x - ox);
+                by0 = std::min(by0, batch.vertices[k].y - oy);
+                bx1 = std::max(bx1, batch.vertices[k].x - ox);
+                by1 = std::max(by1, batch.vertices[k].y - oy);
+            }
+            if (bx1 >= s_rect.x0 && bx0 <= s_rect.x1 && by1 >= s_rect.y0 && by0 <= s_rect.y1)
+            {
+                ++s_rectCount;
+                std::fprintf(stderr, "[gs:rect] #%ld f=%llu type=%u tme=%u abe=%u fst=%u fge=%u fbp=%u fbw=%u fpsm=0x%x fbmsk=0x%x tbp0=%u tbw=%u tpsm=0x%x tw=%d th=%d cbp=%u cpsm=0x%x csa=%u tfx=%u tcc=%u tex1=0x%llx clamp=0x%llx alpha=0x%llx test=0x%llx texa=%u/%u/%u",
+                             s_rectCount, static_cast<unsigned long long>(g_legendiaFrame.load()), static_cast<unsigned>(state.prim.type),
+                             static_cast<unsigned>(state.prim.tme), static_cast<unsigned>(state.prim.abe), static_cast<unsigned>(state.prim.fst),
+                             static_cast<unsigned>(state.prim.fge), static_cast<unsigned>(ctx.frame.fbp), static_cast<unsigned>(ctx.frame.fbw),
+                             static_cast<unsigned>(ctx.frame.psm), static_cast<unsigned>(ctx.frame.fbmsk), static_cast<unsigned>(ctx.tex0.tbp0),
+                             static_cast<unsigned>(ctx.tex0.tbw), static_cast<unsigned>(ctx.tex0.psm), state.textureWidth, state.textureHeight,
+                             static_cast<unsigned>(ctx.tex0.cbp), static_cast<unsigned>(ctx.tex0.cpsm), static_cast<unsigned>(ctx.tex0.csa),
+                             static_cast<unsigned>(ctx.tex0.tfx), static_cast<unsigned>(ctx.tex0.tcc), static_cast<unsigned long long>(ctx.tex1),
+                             static_cast<unsigned long long>(ctx.clamp), static_cast<unsigned long long>(ctx.alpha),
+                             static_cast<unsigned long long>(ctx.test), static_cast<unsigned>(state.texa.ta0), static_cast<unsigned>(state.texa.ta1),
+                             static_cast<unsigned>(state.texa.aem ? 1u : 0u));
+                for (uint32_t k = 0; k < batch.vertexCount; ++k)
+                {
+                    const GSVertex &v = batch.vertices[k];
+                    std::fprintf(stderr, " v%u=(%.4f,%.4f uv=%.4f,%.4f st=%.4f,%.4f,%.4f rgba=%u,%u,%u,%u)", k, v.x - ox, v.y - oy, v.u / 16.0, v.v / 16.0,
+                                 v.s, v.t, v.q, v.r, v.g, v.b, v.a);
+                }
+                std::fputc('\n', stderr);
+            }
+        }
+    }
+    {
+        // [legendia] debug: PS2X_GS_BIGZ_LOG=<n> logs the first n primitives that write depth >= 0x800000 (state and
+        // vertices), cheaply enough to stay on for a whole run.
+        static const long s_bigzMax = []()
+        {
+            const char *v = std::getenv("PS2X_GS_BIGZ_LOG");
+            return v ? std::atol(v) : 0L;
+        }();
+        static long s_bigzCount = 0;
+        static const uint64_t s_bigzFrom = []()
+        {
+            const char *v = std::getenv("PS2X_GS_BIGZ_FROM");
+            return v ? static_cast<uint64_t>(std::strtoull(v, nullptr, 10)) : 0ull;
+        }();
+        // Alpha test NEVER with AFAIL=FB_ONLY never writes depth (the game's frame clears).
+        const bool fbOnly = (ctx.test & 1u) != 0u && ((ctx.test >> 1) & 7u) == 0u && ((ctx.test >> 12) & 3u) == 1u;
+        if (s_bigzMax > 0 && s_bigzCount < s_bigzMax && !ctx.zbuf.zmask && ((ctx.test >> 16) & 1u) != 0u && !fbOnly &&
+            g_primStatsFrame.load(std::memory_order_relaxed) >= s_bigzFrom)
+        {
+            double maxZ = 0.0;
+            for (uint32_t k = 0; k < batch.vertexCount; ++k)
+                maxZ = std::max(maxZ, batch.vertices[k].z);
+            if (maxZ >= 8388608.0)
+            {
+                ++s_bigzCount;
+                std::fprintf(stderr, "[gs:bigz] f=%llu #%ld type=%u tme=%u abe=%u fst=%u fbp=%u fbmsk=0x%x ctxt=%u zbp=%u zpsm=0x%x test=0x%llx alpha=0x%llx tbp0=%u tpsm=0x%x ofx=%u ofy=%u",
+                             static_cast<unsigned long long>(g_primStatsFrame.load()), s_bigzCount, static_cast<unsigned>(state.prim.type), static_cast<unsigned>(state.prim.tme),
+                             static_cast<unsigned>(state.prim.abe), static_cast<unsigned>(state.prim.fst), static_cast<unsigned>(ctx.frame.fbp),
+                             static_cast<unsigned>(ctx.frame.fbmsk), static_cast<unsigned>(state.prim.ctxt),
+                             static_cast<unsigned>(ctx.zbuf.zbp), static_cast<unsigned>(ctx.zbuf.psm), static_cast<unsigned long long>(ctx.test),
+                             static_cast<unsigned long long>(ctx.alpha), static_cast<unsigned>(ctx.tex0.tbp0), static_cast<unsigned>(ctx.tex0.psm),
+                             static_cast<unsigned>(ctx.xyoffset.ofx >> 4), static_cast<unsigned>(ctx.xyoffset.ofy >> 4));
+                for (uint32_t k = 0; k < batch.vertexCount; ++k)
+                    std::fprintf(stderr, " v%u=(%.2f,%.2f,z=%.0f q=%.4f rgba=%u,%u,%u,%u)", k, batch.vertices[k].x, batch.vertices[k].y, batch.vertices[k].z,
+                                 batch.vertices[k].q, batch.vertices[k].r, batch.vertices[k].g, batch.vertices[k].b, batch.vertices[k].a);
+                std::fprintf(stderr, "\n");
+            }
+        }
+    }
+    {
+        // [legendia] debug: PS2X_GS_FLUSH_TEX=1 draws every textured primitive alone, in order
+        static const bool s_flushTex = std::getenv("PS2X_GS_FLUSH_TEX") != nullptr;
+        if (s_flushTex && state.prim.tme)
+        {
+            FlushPendingUnlocked(FlushReason::DrawAlone);
+            DrawPrimitive(batch);
+            return;
+        }
+    }
     const uint32_t maxX = ctx.scissor.x1;
     const uint32_t maxY = ctx.scissor.y1;
     const uint32_t fbw = std::max<u32>(ctx.frame.fbw, 1u);
-    const PageSpan frame = pageSpan(GSInternal::framePageBaseToBlock(ctx.frame.fbp), fbw, ctx.frame.psm, 0u, 0u, maxX, maxY);
-    const PageSpan depth = pageSpan(GSInternal::framePageBaseToBlock(ctx.zbuf.zbp), fbw, ctx.zbuf.psm, 0u, 0u, maxX, maxY);
+    // [legendia] The pages a primitive writes are those under its bounds (every rasterizer stays inside them), not
+    // the whole scissor: a 512x448 scissor spans 140 pages from fbp=508 and wraps around VRAM onto the textures of
+    // the PSMT8 conversion sprites that only write fbp=508, so ~1,800 of them per frame were drawn alone, one by one.
+    // The scissor spans still key tracked batches (spanKey), which rely on every primitive addressing the same pages.
+    const PixelBounds bounds = primitiveBounds(batch);
+    const uint32_t frameBase = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
+    const uint32_t depthBase = GSInternal::framePageBaseToBlock(ctx.zbuf.zbp);
+    auto drawnSpan = [&](uint32_t baseBlock, uint32_t psm)
+    {
+        return bounds.empty() ? PageSpan{} : pageSpan(baseBlock, fbw, psm, static_cast<uint32_t>(bounds.x0), static_cast<uint32_t>(bounds.y0),
+                                                     static_cast<uint32_t>(bounds.x1), static_cast<uint32_t>(bounds.y1));
+    };
+    const PageSpan frame = drawnSpan(frameBase, ctx.frame.psm);
+    const PageSpan frameScissor = pageSpan(frameBase, fbw, ctx.frame.psm, 0u, 0u, maxX, maxY);
+    // [legendia] With ZMSK set and the depth test NEVER/ALWAYS the primitive neither reads nor writes depth, so
+    // the Z buffer's pages are not part of what it touches. Counting them made format-conversion sprites whose
+    // (unused) Z buffer shares pages with their target draw alone, one by one, thousands per field frame.
+    const bool depthUnused = ctx.zbuf.zmask && ((ctx.test >> 17) & 3u) <= 1u;
+    const PageSpan depth = depthUnused ? PageSpan{} : drawnSpan(depthBase, ctx.zbuf.psm);
+    const PageSpan depthScissor = depthUnused ? PageSpan{} : pageSpan(depthBase, fbw, ctx.zbuf.psm, 0u, 0u, maxX, maxY);
     PageSpan texture{};
     if (state.prim.tme)
     {
         const auto &tex = ctx.tex0;
-        const uint32_t extentU = (ctx.clamp & 0x2u) != 0u ? 1024u : std::max<uint32_t>(state.textureWidth, 1u);
-        const uint32_t extentV = ((ctx.clamp >> 2) & 0x2u) != 0u ? 1024u : std::max<uint32_t>(state.textureHeight, 1u);
-        texture = pageSpan(tex.tbp0, tex.tbw, tex.psm, 0u, 0u, extentU - 1u, extentV - 1u);
+        uint32_t u0 = 0u, u1 = 0u, v0 = 0u, v1 = 0u;
+        textureAxisRange(ctx.clamp, false, state.textureWidth, u0, u1);
+        textureAxisRange(ctx.clamp, true, state.textureHeight, v0, v1);
+        texture = pageSpan(tex.tbp0, tex.tbw, tex.psm, u0, v0, u1, v1);
     }
     // T8H/T4HL/T4HH sample only the top byte of 32-bit words, which RGB24/Z24 writes leave alone, so
     // such reads do not depend on the order of those writes.
@@ -1083,13 +1717,81 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
 
     // A pixel's colour and depth must not share memory, and the primitive must not sample anything its
     // own writes change; otherwise it is drawn alone, in order.
-    if (spansOverlap(frame, depth) || (texture.count != 0u && (readsChanged(frame, frameTop) || readsChanged(depth, depthTop))))
+    // The palette a queued indexed primitive samples, captured now (palette loads run before the batch is drawn).
+    auto capturePendingClut = [&]() -> int32_t
     {
-        FlushPendingUnlocked(FlushReason::DrawAlone);
-        GSStatTimer timer(kTimeAlone);
+        int32_t clutIndex = -1;
+        // [legendia] -2: the palette as the serial runner has it when drawing (it owns it, see LoadClutNow).
+        if (m_clutQueued && state.prim.tme && (isFourBitIndexedPsm(ctx.tex0.psm) || isEightBitIndexedPsm(ctx.tex0.psm)))
+            return -2;
+        if (state.prim.tme && (isFourBitIndexedPsm(ctx.tex0.psm) || isEightBitIndexedPsm(ctx.tex0.psm)))
+        {
+            const uint64_t clutKey = (static_cast<uint64_t>(ctx.tex0.cpsm) << 0u) | (static_cast<uint64_t>(ctx.tex0.csm) << 8u) |
+                                     (static_cast<uint64_t>(ctx.tex0.csa) << 16u) | (static_cast<uint64_t>(ctx.tex0.psm) << 24u) |
+                                     (static_cast<uint64_t>(state.texa.ta0) << 32u) | (static_cast<uint64_t>(state.texa.ta1) << 40u) |
+                                     (static_cast<uint64_t>(state.texa.aem ? 1u : 0u) << 48u);
+            if (m_pendingCluts.empty() || m_pendingClutGeneration != m_clutGeneration || m_pendingClutKey != clutKey)
+            {
+                m_pendingCluts.emplace_back();
+                ExpandClut(state, m_pendingCluts.back().data());
+                m_pendingClutGeneration = m_clutGeneration;
+                m_pendingClutKey = clutKey;
+            }
+            clutIndex = static_cast<int32_t>(m_pendingCluts.size() - 1u);
+        }
+        return clutIndex;
+    };
+    // [legendia] A primitive that must be drawn alone (it samples what it, or its depth, writes) joins a run of such
+    // primitives drawn in order, one by one and pixel by pixel, exactly as alone; a TEXFLUSH inside the run empties
+    // the cache at its place (m_pendingEvents). The run is drawn like a serial batch, off this thread.
+    auto queueAlone = [&]()
+    {
+        if (!m_pending.empty() && !m_pendingSerialOnly)
+            FlushPendingAsyncUnlocked(FlushReason::DrawAlone);
+        m_pendingSerialOnly = true;
         if (gsStatsEnabled())
             gsStats().alonePrims.fetch_add(1u, std::memory_order_relaxed);
-        DrawPrimitive(batch);
+        const int32_t aloneClut = capturePendingClut();
+        m_pendingClutIndex.push_back(aloneClut);
+        m_pending.push_back(batch);
+        m_pendingRows.push_back(bounds.empty() ? RowRange{0, -1} : RowRange{bounds.y0, bounds.y1});
+        m_pendingPixels += bounds.area();
+        if (m_pending.size() >= kMaxPendingPrimitives)
+            FlushPendingAsyncUnlocked(FlushReason::Full);
+    };
+    // [legendia] debug: PS2X_GS_PRIM_STATS also counts primitives drawn alone, by cause and state.
+    auto countAlone = [&](const char *cause)
+    {
+        if (!primStatsEnabled())
+            return;
+        char key[200];
+        std::snprintf(key, sizeof(key), "ALONE %s type=%u fbp=%u fpsm=0x%x fbw=%u zbp=%u zpsm=0x%x zmsk=%u ztst=%u tbp0=%u tbw=%u tpsm=0x%x tw=%u th=%u clamp=0x%llx tex=%u+%u frame=%u+%u depth=%u+%u",
+                      cause, static_cast<unsigned>(state.prim.type), static_cast<unsigned>(ctx.frame.fbp), static_cast<unsigned>(ctx.frame.psm),
+                      static_cast<unsigned>(fbw), static_cast<unsigned>(ctx.zbuf.zbp), static_cast<unsigned>(ctx.zbuf.psm),
+                      static_cast<unsigned>(ctx.zbuf.zmask), static_cast<unsigned>((ctx.test >> 17) & 3u), static_cast<unsigned>(ctx.tex0.tbp0),
+                      static_cast<unsigned>(ctx.tex0.tbw), static_cast<unsigned>(ctx.tex0.psm), static_cast<unsigned>(state.textureWidth),
+                      static_cast<unsigned>(state.textureHeight), static_cast<unsigned long long>(ctx.clamp), texture.first, texture.count,
+                      frame.first, frame.count, depth.first, depth.count);
+        std::lock_guard<std::mutex> lock(g_primStatsMutex);
+        ++g_primStats[key];
+        static const bool s_geom = std::getenv("PS2X_GS_ALONE_GEOM") != nullptr;
+        if (s_geom && batch.vertexCount >= 2u)
+        {
+            const PixelBounds pb = primitiveBounds(batch);
+            const auto &v0 = batch.vertices[0], &v1 = batch.vertices[batch.vertexCount - 1u];
+            std::snprintf(key, sizeof(key), "GEOM fbp=%u tbp0=%u xy=%d,%d-%d,%d uv=%.1f,%.1f-%.1f,%.1f st=%.3f,%.3f q=%.2f fbmsk=0x%x abe=%u alpha=0x%llx cbp=%u csa=%u sc=%u,%u-%u,%u",
+                          static_cast<unsigned>(ctx.frame.fbp), static_cast<unsigned>(ctx.tex0.tbp0), pb.x0, pb.y0, pb.x1, pb.y1,
+                          v0.u / 16.0, v0.v / 16.0, v1.u / 16.0, v1.v / 16.0, v0.s, v0.t, v0.q, static_cast<unsigned>(ctx.frame.fbmsk),
+                          static_cast<unsigned>(state.prim.abe), static_cast<unsigned long long>(ctx.alpha), static_cast<unsigned>(ctx.tex0.cbp),
+                          static_cast<unsigned>(ctx.tex0.csa), static_cast<unsigned>(ctx.scissor.x0), static_cast<unsigned>(ctx.scissor.y0),
+                          static_cast<unsigned>(ctx.scissor.x1), static_cast<unsigned>(ctx.scissor.y1));
+            ++g_primStats[key];
+        }
+    };
+    if (spansOverlap(frame, depth) || (texture.count != 0u && (readsChanged(frame, frameTop) || readsChanged(depth, depthTop))))
+    {
+        countAlone(spansOverlap(frame, depth) ? "fz" : (readsChanged(frame, frameTop) ? "tf" : "tz"));
+        queueAlone();
         return;
     }
     const bool selfAlias = texture.count != 0u && (spansOverlap(texture, frame) || spansOverlap(texture, depth));
@@ -1100,26 +1802,27 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
     const bool trackable = state.prim.tme && samplesEveryPixel && GSMem::TargetPixelOffset(ctx.frame.psm) && GSMem::TargetPixelOffset(ctx.zbuf.psm);
     if (selfAlias && !trackable)
     {
-        FlushPendingUnlocked(FlushReason::DrawAlone);
-        GSStatTimer timer(kTimeAlone);
-        if (gsStatsEnabled())
-            gsStats().alonePrims.fetch_add(1u, std::memory_order_relaxed);
-        DrawPrimitive(batch);
+        countAlone("self");
+        queueAlone();
         return;
     }
+    if (m_pendingSerialOnly && !m_pending.empty())
+        FlushPendingAsyncUnlocked(FlushReason::DrawAlone);
 
     // Every queued primitive must address colour and depth the same way, so a pixel's bytes stay on the
     // row range that owns the pixel.
     const uint64_t targetKey = (static_cast<uint64_t>(ctx.frame.fbp) << 0u) ^ (static_cast<uint64_t>(fbw) << 12u) ^
                                (static_cast<uint64_t>(ctx.frame.psm) << 20u) ^ (static_cast<uint64_t>(ctx.zbuf.zbp) << 28u) ^
                                (static_cast<uint64_t>(ctx.zbuf.psm) << 40u) ^ (1ull << 63u);
-    const uint64_t spanKey = (static_cast<uint64_t>(frame.first) << 0u) | (static_cast<uint64_t>(frame.count) << 16u) |
-                             (static_cast<uint64_t>(depth.first) << 32u) | (static_cast<uint64_t>(depth.count) << 48u);
+    const uint64_t spanKey = (static_cast<uint64_t>(frameScissor.first) << 0u) | (static_cast<uint64_t>(frameScissor.count) << 16u) |
+                             (static_cast<uint64_t>(depthScissor.first) << 32u) | (static_cast<uint64_t>(depthScissor.count) << 48u);
     auto aliasesPending = [&]()
     {
         return selfAlias || anyPage(m_pendingWritePages, texture) || anyPage(m_pendingTexturePages, frame) ||
                anyPage(m_pendingTexturePages, depth);
     };
+    if (m_pendingTexflush && aliasesPending())
+        FlushPendingAsyncUnlocked(FlushReason::TextureFlush); // [legendia] tracked batches need the real TEXFLUSH
     if (!m_pending.empty())
     {
         const bool readsPendingWrites = topReader ? anyPage(m_pendingTopWritePages, texture) : anyPage(m_pendingWritePages, texture);
@@ -1166,7 +1869,10 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
         }
     }
 
+    if (m_pendingTexflush && state.prim.tme)
+        m_pendingTexflushRead = true;
     m_pendingTargetKey = targetKey;
+
     markPages(m_pendingWritePages, frame);
     markPages(m_pendingWritePages, depth);
     markPages(m_pendingFramePages, frame);
@@ -1176,25 +1882,9 @@ void GSCpuBackend::QueuePrimitive(const GSPrimitiveBatch &batch)
     markPages(m_pendingTexturePages, texture);
     if (!topReader)
         markPages(m_pendingFullTexturePages, texture);
-    int32_t clutIndex = -1;
-    if (state.prim.tme && (isFourBitIndexedPsm(ctx.tex0.psm) || isEightBitIndexedPsm(ctx.tex0.psm)))
-    {
-        const uint64_t clutKey = (static_cast<uint64_t>(ctx.tex0.cpsm) << 0u) | (static_cast<uint64_t>(ctx.tex0.csm) << 8u) |
-                                 (static_cast<uint64_t>(ctx.tex0.csa) << 16u) | (static_cast<uint64_t>(ctx.tex0.psm) << 24u) |
-                                 (static_cast<uint64_t>(state.texa.ta0) << 32u) | (static_cast<uint64_t>(state.texa.ta1) << 40u) |
-                                 (static_cast<uint64_t>(state.texa.aem ? 1u : 0u) << 48u);
-        if (m_pendingCluts.empty() || m_pendingClutGeneration != m_clutGeneration || m_pendingClutKey != clutKey)
-        {
-            m_pendingCluts.emplace_back();
-            ExpandClut(state, m_pendingCluts.back().data());
-            m_pendingClutGeneration = m_clutGeneration;
-            m_pendingClutKey = clutKey;
-        }
-        clutIndex = static_cast<int32_t>(m_pendingCluts.size() - 1u);
-    }
+    const int32_t clutIndex = capturePendingClut();
     m_pendingClutIndex.push_back(clutIndex);
     m_pending.push_back(batch);
-    const PixelBounds bounds = primitiveBounds(batch);
     // A row of slack on each side: bands only use this to skip primitives that cannot reach them.
     m_pendingRows.push_back(bounds.empty() ? RowRange{0, -1} : RowRange{bounds.y0 - 1, bounds.y1 + 1});
     addRowWeights(m_pendingRowWeights, bounds);
@@ -1211,6 +1901,9 @@ void GSCpuBackend::ClearPendingUnlocked()
     m_pendingRows.clear();
     m_pendingClutGeneration = UINT64_MAX;
     m_pendingClutReadIndex = 0u;
+    m_pendingClutPage = UINT32_MAX;
+    m_pendingSerialOnly = false;
+    m_pendingEvents.clear();
     m_pendingWritePages.reset();
     m_pendingTexturePages.reset();
     m_pendingFramePages.reset();
@@ -1218,6 +1911,8 @@ void GSCpuBackend::ClearPendingUnlocked()
     m_pendingFullTexturePages.reset();
     m_pendingTopWritePages.reset();
     m_pendingTracked = false;
+    m_pendingTexflush = false;
+    m_pendingTexflushRead = false;
     m_pendingTrackable = true;
     m_pendingPixels = 0u;
     m_pendingRowWeights.fill(0u);
@@ -1242,6 +1937,20 @@ void GSCpuBackend::FlushPendingUnlocked(FlushReason reason)
 
 void GSCpuBackend::WaitInFlightUnlocked()
 {
+    if (m_serialQueued)
+    {
+        // [legendia] Serial jobs draw with the real texture cache in order: nothing to settle afterwards.
+        {
+            GSStatTimer timer(kTimeSerialBatch);
+            m_serialRunner->drain();
+        }
+        m_serialQueued = false;
+        // [legendia] PS2X_GS_VERIFY keeps the palette state with the runner (it drains before every batch).
+        if (!batchVerify().enabled)
+            m_clutQueued = false;
+        m_queuedWritePages.reset();
+        EndBatchVerifyUnlocked();
+    }
     if (!m_inflight.active)
         return;
     InFlight &f = m_inflight;
@@ -1260,20 +1969,163 @@ void GSCpuBackend::WaitInFlightUnlocked()
     if (f.tracked)
         FinishTracked();
     else
-        FinishUntracked();
+        FinishUntracked(f);
+    if (f.invalidateAfter)
+    {
+        f.invalidateAfter = false;
+        m_texturePageCache.Invalidate();
+    }
+    EndBatchVerifyUnlocked();
+}
+
+// [legendia] debug: PS2X_GS_VERIFY=1 checks that batching changes nothing. Before a batch is drawn (serially or by
+// the bands), the same primitives are drawn one by one, pixel by pixel, from the same VRAM and texture cache (as
+// they would be drawn alone); after the batch, all of VRAM and the texture cache's effective contents must match.
+void GSCpuBackend::BeginBatchVerifyUnlocked(int kind, bool invalidateAfter)
+{
+    BatchVerify &v = batchVerify();
+    v.before.assign(m_vram, m_vram + m_vramSize);
+    v.cacheBefore = m_texturePageCache;
+    const std::array<uint16_t, 512> clutBefore = m_clut;
+    const auto clutCbpBefore = m_clutCbp;
+    bool loads = false;
+    size_t event = 0u;
+    // [legendia] The reference takes the general per-pixel paths, so the fast paths are checked against them.
+    struct GenericOnly
+    {
+        GenericOnly() { g_gsGenericOnly = true; }
+        ~GenericOnly() { g_gsGenericOnly = false; }
+    } genericOnly;
+    for (size_t i = 0; i < m_pending.size(); ++i)
+    {
+        for (; event < m_pendingEvents.size() && m_pendingEvents[event].index == i; ++event)
+        {
+            loads = loads || m_pendingEvents[event].kind == BatchEvent::kClutLoad;
+            ApplyBatchEventUnlocked(m_pendingEvents[event]);
+        }
+        const int32_t clutIndex = m_pendingClutIndex[i];
+        DrawPrimitive(m_pending[i], clutIndex >= 0 ? m_pendingCluts[static_cast<size_t>(clutIndex)].data() : nullptr, false);
+    }
+    for (; event < m_pendingEvents.size(); ++event)
+    {
+        loads = loads || m_pendingEvents[event].kind == BatchEvent::kClutLoad;
+        ApplyBatchEventUnlocked(m_pendingEvents[event]);
+    }
+    // Batches drawn on the GS thread (tracked) still settle a palette load and a lazy TEXFLUSH as before.
+    if (m_pendingEvents.empty() && m_pendingClutReadIndex != 0u && m_pendingClutReadIndex == m_pending.size())
+        ApplyClutReadUnlocked(m_pendingClutPage);
+    if (invalidateAfter && m_pendingEvents.empty())
+        m_texturePageCache.Invalidate();
+    v.ref.assign(m_vram, m_vram + m_vramSize);
+    v.cacheRef = m_texturePageCache;
+    if (loads)
+    {
+        m_clut = clutBefore;
+        m_clutCbp = clutCbpBefore;
+        m_clutGeneration = nextClutGeneration();
+    }
+    std::memcpy(m_vram, v.before.data(), m_vramSize);
+    m_texturePageCache = v.cacheBefore;
+    v.pending = true;
+    v.kind = kind;
+    v.prims = m_pending.size();
+    v.first = m_pending.empty() ? GSPrimitiveBatch{} : m_pending.front();
+}
+
+void GSCpuBackend::EndBatchVerifyUnlocked()
+{
+    BatchVerify &v = batchVerify();
+    if (!v.pending)
+        return;
+    v.pending = false;
+    ++v.checked[v.kind];
+    v.checkedPrims[v.kind] += v.prims;
+    uint32_t pageRef = 0u, pageNow = 0u;
+    const bool cachedRef = v.cacheRef.CachedPage(pageRef), cachedNow = m_texturePageCache.CachedPage(pageNow);
+    bool cacheSame = cachedRef == cachedNow && (!cachedRef || pageRef == pageNow);
+    if (cacheSame && cachedRef)
+        cacheSame = std::memcmp(v.cacheRef.PageBytes(v.ref.data()), m_texturePageCache.PageBytes(m_vram), GSMem::TexturePageCache::kPageSize) == 0;
+    size_t diff = 0u, first = SIZE_MAX;
+    if (std::memcmp(v.ref.data(), m_vram, m_vramSize) != 0)
+        for (size_t k = 0; k < m_vramSize; ++k)
+            if (v.ref[k] != m_vram[k])
+            {
+                ++diff;
+                if (first == SIZE_MAX)
+                    first = k;
+            }
+    const char *kindNames[3] = {"tracked", "untracked", "serial"};
+    if (diff != 0u || !cacheSame)
+    {
+        ++v.mismatches[v.kind];
+        if (v.mismatches[0] + v.mismatches[1] + v.mismatches[2] <= 20u)
+        {
+            const GSDrawState &st = v.first.state;
+            std::fprintf(stderr, "[gs verify] mismatch %s batch prims=%zu bytes=%zu first=0x%zx cache=%d (ref %d:%u now %d:%u) first prim: type=%u tme=%u fbp=%u fpsm=0x%x tbp0=%u tpsm=0x%x\n",
+                         kindNames[v.kind], v.prims, diff, first == SIZE_MAX ? static_cast<size_t>(0u) : first, cacheSame ? 1 : 0, cachedRef ? 1 : 0, pageRef,
+                         cachedNow ? 1 : 0, pageNow, static_cast<unsigned>(st.prim.type), static_cast<unsigned>(st.prim.tme),
+                         static_cast<unsigned>(st.context.frame.fbp), static_cast<unsigned>(st.context.frame.psm),
+                         static_cast<unsigned>(st.context.tex0.tbp0), static_cast<unsigned>(st.context.tex0.psm));
+        }
+    }
+    const uint64_t total = v.checked[0] + v.checked[1] + v.checked[2];
+    if ((total % 20000u) == 0u)
+        std::fprintf(stderr, "[gs verify] batches checked tracked=%llu untracked=%llu serial=%llu (prims %llu/%llu/%llu) mismatches=%llu/%llu/%llu\n",
+                     static_cast<unsigned long long>(v.checked[0]), static_cast<unsigned long long>(v.checked[1]),
+                     static_cast<unsigned long long>(v.checked[2]), static_cast<unsigned long long>(v.checkedPrims[0]),
+                     static_cast<unsigned long long>(v.checkedPrims[1]), static_cast<unsigned long long>(v.checkedPrims[2]),
+                     static_cast<unsigned long long>(v.mismatches[0]), static_cast<unsigned long long>(v.mismatches[1]),
+                     static_cast<unsigned long long>(v.mismatches[2]));
 }
 
 void GSCpuBackend::FlushPendingAsyncUnlocked(FlushReason reason)
 {
-    // One batch in flight at a time: the next one may sample what this one draws.
-    WaitInFlightUnlocked();
+    // One batch in flight at a time: the next one may sample what this one draws. [legendia] Except serial jobs,
+    // which queue behind each other on the serial runner and draw in order; deciding to draw a batch serially
+    // touches neither VRAM nor the texture cache unless it is tracked.
+    // Nothing to launch: callers that need what is in flight finished wait for it (FlushPendingUnlocked).
     if (m_pending.empty())
         return;
+    const bool serialJob = m_pendingSerialOnly ||
+                           (!m_pendingTracked && !(m_pendingPixels >= kMinParallelPixels && RasterParticipants() > 1u));
+    if ((m_pendingTracked && !m_pendingSerialOnly) || m_inflight.active || batchVerify().enabled)
+        WaitInFlightUnlocked();
     const bool statsEnabled = gsStatsEnabled();
     if (statsEnabled)
         gsStats().flushes[static_cast<size_t>(reason)].fetch_add(1u, std::memory_order_relaxed);
+    // [legendia] An untracked batch for the bands is queued too: the serial runner decides between bands and a
+    // serial draw from the cache state at its turn, and launches and settles the bands itself (DrawBandsJob).
+    if (!serialJob && !m_pendingTracked)
+    {
+        if (statsEnabled)
+        {
+            GSStatCounters &stats = gsStats();
+            stats.batches[1].fetch_add(1u, std::memory_order_relaxed);
+            stats.batchPrims[1].fetch_add(m_pending.size(), std::memory_order_relaxed);
+            stats.batchPixels[1].fetch_add(m_pendingPixels, std::memory_order_relaxed);
+        }
+        GSStatTimer timer(kTimeUntracked);
+        const bool invalidateAfter = m_pendingTexflush && !m_pendingTexflushRead;
+        if (batchVerify().enabled && m_vram)
+            BeginBatchVerifyUnlocked(1, invalidateAfter);
+        SerialJob job;
+        job.bands = true;
+        job.batched = true;
+        job.prims.swap(m_pending);
+        job.cluts.swap(m_pendingCluts);
+        job.clutIndex.swap(m_pendingClutIndex);
+        job.rows.swap(m_pendingRows);
+        job.events.swap(m_pendingEvents);
+        job.weights = m_pendingRowWeights;
+        job.writePages = m_pendingWritePages;
+        job.texturePages = m_pendingTexturePages;
+        m_queuedWritePages |= m_pendingWritePages;
+        PushSerialJobUnlocked(std::move(job));
+        ClearPendingUnlocked();
+        return;
+    }
 
-    bool parallel = m_pendingPixels >= kMinParallelPixels && RasterParticipants() > 1u;
+    bool parallel = !m_pendingSerialOnly && m_pendingPixels >= kMinParallelPixels && RasterParticipants() > 1u;
     // A tracked batch too small to wake the workers is still drawn as a band, on this thread: drawn serially
     // it would get palette loads queued in between wrong (see LoadClutNow).
     bool inlineBand = false;
@@ -1306,19 +2158,422 @@ void GSCpuBackend::FlushPendingAsyncUnlocked(FlushReason reason)
         stats.batchPixels[kind].fetch_add(m_pendingPixels, std::memory_order_relaxed);
     }
     GSStatTimer timer(kind == 0 ? kTimeTracked : kind == 1 ? kTimeUntracked : kTimeSerialBatch);
+    const bool invalidateAfter = m_pendingTexflush && !m_pendingTexflushRead;
+    if (batchVerify().enabled && m_vram)
+        BeginBatchVerifyUnlocked(kind, invalidateAfter);
     if (parallel)
     {
         LaunchInFlight(m_pendingTracked, inlineBand);
+        m_inflight.invalidateAfter = invalidateAfter;
     }
     else
     {
-        for (size_t i = 0; i < m_pending.size(); ++i)
-        {
-            const int32_t clutIndex = m_pendingClutIndex[i];
-            DrawPrimitive(m_pending[i], clutIndex >= 0 ? m_pendingCluts[static_cast<size_t>(clutIndex)].data() : nullptr);
-        }
+        // [legendia] Queued for the serial runner (see SerialRunner). An untracked batch's primitives never sample
+        // pages the batch writes (QueuePrimitive flushes or tracks first), and colour and depth never share pages,
+        // so they take the batched (span) paths like a band; a run of primitives drawn alone, and a tracked batch,
+        // are drawn pixel by pixel.
+        SerialJob job;
+        job.prims.swap(m_pending);
+        job.cluts.swap(m_pendingCluts);
+        job.clutIndex.swap(m_pendingClutIndex);
+        job.events.swap(m_pendingEvents);
+        job.batched = !m_pendingTracked && !m_pendingSerialOnly;
+        // Every lazy TEXFLUSH is an event at its place; a batch without one keeps the GS-thread rule.
+        job.invalidateAfter = invalidateAfter && job.events.empty();
+        m_queuedWritePages |= m_pendingWritePages;
+        PushSerialJobUnlocked(std::move(job));
     }
     ClearPendingUnlocked();
+}
+
+void GSCpuBackend::PushSerialJobUnlocked(SerialJob &&job)
+{
+    {
+        // [legendia] debug: PS2X_GS_JOB_LOG=<frame> writes the next 6000 jobs from that frame to gs_jobs.txt, one per
+        // line: kind, primitives, pixels-ish, first primitive's frame/texture base.
+        static const long s_from = []()
+        {
+            const char *v = std::getenv("PS2X_GS_JOB_LOG");
+            return v ? std::atol(v) : -1L;
+        }();
+        static int s_left = 9000;
+        static bool s_synced = false; // starts after the first frame capture, so the log is whole frames
+        static FILE *s_file = nullptr;
+        if (s_from >= 0 && !s_synced && job.capture && g_legendiaFrame.load(std::memory_order_relaxed) >= static_cast<uint64_t>(s_from))
+            s_synced = true;
+        else if (s_synced && s_left > 0)
+        {
+            if (!s_file)
+                s_file = std::fopen("gs_jobs.txt", "w");
+            --s_left;
+            const char kind = job.capture ? 'P' : job.clutLoad ? 'C' : job.transferKind == 1u ? 't' : job.transferKind == 2u ? 'T'
+                              : job.bands ? 'B' : job.batched ? 'S' : 'A';
+            unsigned fbp = 0, tbp = 0, tme = 0;
+            if (!job.prims.empty())
+            {
+                const auto &c = job.prims[0].state.context;
+                fbp = c.frame.fbp;
+                tbp = c.tex0.tbp0;
+                tme = job.prims[0].state.prim.tme;
+            }
+            uint64_t px = 0;
+            for (const RowRange &r : job.rows)
+                px += r.end >= r.begin ? static_cast<uint64_t>(r.end - r.begin + 1) : 0u;
+            std::fprintf(s_file, "%c n=%zu rows=%llu fbp=%u tbp=%u tme=%u ev=%zu dbp=%u bytes=%zu\n", kind, job.prims.size(),
+                         static_cast<unsigned long long>(px), fbp, tbp, tme, job.events.size(),
+                         job.transferKind ? static_cast<unsigned>(job.transfer.bitbltbuf.dbp) : 0u, job.data.size());
+            // The first 40 jobs in full: every primitive's state and vertices.
+            if (true)
+            {
+                for (size_t i = 0; i < job.prims.size(); ++i)
+                {
+                    const GSPrimitiveBatch &b = job.prims[i];
+                    const auto &c = b.state.context;
+                    std::fprintf(s_file, "   p%zu type=%u tme=%u abe=%u fst=%u fbp=%u fbw=%u fpsm=0x%x fbmsk=0x%x tbp=%u tbw=%u tpsm=0x%x tw=%d th=%d cbp=%u cpsm=0x%x csm=%u csa=%u tfx=%u tcc=%u tex1=0x%llx clamp=0x%llx alpha=0x%llx test=0x%llx fba=%u texa=%u/%u/%u ofs=%u,%u sc=%u,%u-%u,%u",
+                                 i, (unsigned)b.state.prim.type, (unsigned)b.state.prim.tme, (unsigned)b.state.prim.abe, (unsigned)b.state.prim.fst,
+                                 (unsigned)c.frame.fbp, (unsigned)c.frame.fbw, (unsigned)c.frame.psm, (unsigned)c.frame.fbmsk, (unsigned)c.tex0.tbp0,
+                                 (unsigned)c.tex0.tbw, (unsigned)c.tex0.psm, b.state.textureWidth, b.state.textureHeight, (unsigned)c.tex0.cbp,
+                                 (unsigned)c.tex0.cpsm, (unsigned)c.tex0.csm, (unsigned)c.tex0.csa, (unsigned)c.tex0.tfx, (unsigned)c.tex0.tcc,
+                                 (unsigned long long)c.tex1, (unsigned long long)c.clamp, (unsigned long long)c.alpha, (unsigned long long)c.test,
+                                 (unsigned)c.fba, (unsigned)b.state.texa.ta0, (unsigned)b.state.texa.ta1, (unsigned)(b.state.texa.aem ? 1u : 0u),
+                                 (unsigned)(c.xyoffset.ofx >> 4), (unsigned)(c.xyoffset.ofy >> 4), (unsigned)c.scissor.x0, (unsigned)c.scissor.y0,
+                                 (unsigned)c.scissor.x1, (unsigned)c.scissor.y1);
+                    for (uint32_t k = 0; k < b.vertexCount; ++k)
+                        std::fprintf(s_file, " v%u=(%.4f,%.4f uv=%.4f,%.4f rgba=%u,%u,%u,%u)", k, b.vertices[k].x, b.vertices[k].y,
+                                     b.vertices[k].u / 16.0, b.vertices[k].v / 16.0, b.vertices[k].r, b.vertices[k].g, b.vertices[k].b,
+                                     b.vertices[k].a);
+                    std::fputc('\n', s_file);
+                }
+                for (const BatchEvent &e : job.events)
+                    std::fprintf(s_file, "   event kind=%u index=%zu\n", (unsigned)e.kind, e.index);
+                if (job.clutLoad)
+                    std::fprintf(s_file, "   clut cbp=%u cpsm=0x%x csm=%u csa=%u cld=%u psm=0x%x texclut=%u,%u,%u\n", (unsigned)job.tex0.cbp,
+                                 (unsigned)job.tex0.cpsm, (unsigned)job.tex0.csm, (unsigned)job.tex0.csa, (unsigned)job.tex0.cld,
+                                 (unsigned)job.tex0.psm, (unsigned)job.texclut.cbw, (unsigned)job.texclut.cou, (unsigned)job.texclut.cov);
+                if (job.transferKind)
+                    std::fprintf(s_file, "   trx dir=%u sbp=%u dbp=%u dbw=%u dpsm=0x%x dsa=%u,%u rr=%u,%u\n", job.transfer.direction,
+                                 job.transfer.bitbltbuf.sbp, job.transfer.bitbltbuf.dbp, (unsigned)job.transfer.bitbltbuf.dbw,
+                                 (unsigned)job.transfer.bitbltbuf.dpsm, job.transfer.trxpos.dsax, job.transfer.trxpos.dsay, job.transfer.trxreg.rrw,
+                                 job.transfer.trxreg.rrh);
+                if (job.leadInvalidate || job.leadClutPage != UINT32_MAX)
+                    std::fprintf(s_file, "   lead invalidate=%d clutPage=%u\n", job.leadInvalidate ? 1 : 0, job.leadClutPage);
+            }
+            if (s_left == 0)
+                std::fclose(s_file);
+        }
+    }
+    // [legendia] The first job after a drain records the page of a cached copy that then differed from VRAM, if any:
+    // early palette loads rely on it (see LoadClutBehindQueueUnlocked).
+    if (!m_serialQueued)
+    {
+        uint32_t page = 0u;
+        m_queueStalePage = (m_vram && !m_texturePageCache.MatchesVram(m_vram) && m_texturePageCache.CachedPage(page))
+                               ? (page / GSMem::TexturePageCache::kPageSize) % 512u
+                               : UINT32_MAX;
+        m_serialQueued = true;
+    }
+    if (!m_serialRunner)
+        m_serialRunner = std::make_unique<SerialRunner>([this](SerialJob &queued) { DrawSerialJob(queued); });
+    m_serialRunner->push(std::move(job));
+    m_serialRunner->throttle(128u);
+    // [legendia] PS2X_GS_VERIFY compares a batch before anything queued after it runs.
+    if (batchVerify().pending)
+        WaitInFlightUnlocked();
+}
+
+void GSCpuBackend::DrawSerialJob(SerialJob &job)
+{
+    // [legendia] PS2X_GS_STATS: runner time by job kind.
+    const bool stats = gsStatsEnabled();
+    // [legendia] debug: with PS2X_GS_STATE_STATS, runner time by job kind and the first primitive's target and texture.
+    static const bool s_runKeys = std::getenv("PS2X_GS_STATE_STATS") != nullptr;
+    char runKey[128] = {0};
+    if (s_runKeys && primStatsEnabled())
+    {
+        const char k = job.capture ? 'P' : job.clutLoad ? 'C' : job.transferKind != 0u ? 'T' : job.bands ? 'B' : job.batched ? 'S' : 'A';
+        if (!job.prims.empty())
+        {
+            const auto &c = job.prims[0].state.context;
+            std::snprintf(runKey, sizeof(runKey), "RUN %c type=%u fbp=%u tpsm=0x%x tfx=%u abe=%u", k, static_cast<unsigned>(job.prims[0].state.prim.type),
+                          static_cast<unsigned>(c.frame.fbp), static_cast<unsigned>(c.tex0.psm), static_cast<unsigned>(c.tex0.tfx),
+                          static_cast<unsigned>(job.prims[0].state.prim.abe));
+        }
+        else
+            std::snprintf(runKey, sizeof(runKey), "RUN %c", k);
+    }
+    // [legendia] debug: PS2X_GS_RUN_STATS=1, cheap runner time by job kind and target page, printed every 5 s.
+    static const bool s_runStats = std::getenv("PS2X_GS_RUN_STATS") != nullptr;
+    int runBucket = -1;
+    if (s_runStats)
+    {
+        const int k = job.capture ? 0 : job.clutLoad ? 1 : job.transferKind != 0u ? 2 : job.bands ? 3 : job.batched ? 4 : 5;
+        const unsigned fbp = job.prims.empty() ? 0u : (job.prims[0].state.context.frame.fbp & 511u);
+        runBucket = k * 512 + static_cast<int>(fbp);
+    }
+    const auto started = (stats || runKey[0] || runBucket >= 0) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const size_t prims = job.prims.size();
+    int kind = job.capture ? 6 : job.clutLoad ? 7 : job.transferKind != 0u ? 5 : job.bands ? 3 : job.batched ? 0 : 1;
+    if (!job.capture && !job.clutLoad && job.transferKind == 0u && !job.bands && !job.batched && prims != 0u)
+    {
+        bool aloneRun = true; // a run of primitives drawn alone, or a tracked batch
+        (void)aloneRun;
+        kind = 2;
+    }
+    struct Record
+    {
+        bool stats;
+        int &kind;
+        size_t prims;
+        std::chrono::steady_clock::time_point started;
+        const char *runKey;
+        int runBucket;
+        ~Record()
+        {
+            if (runBucket >= 0)
+            {
+                static std::atomic<uint64_t> s_ns[6 * 512];
+                static std::atomic<uint64_t> s_jobs[6 * 512];
+                static std::atomic<int64_t> s_last{0};
+                const auto now = std::chrono::steady_clock::now();
+                s_ns[runBucket].fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - started).count()), std::memory_order_relaxed);
+                s_jobs[runBucket].fetch_add(1u, std::memory_order_relaxed);
+                const int64_t t = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+                int64_t last = s_last.load(std::memory_order_relaxed);
+                if (last == 0)
+                    s_last.compare_exchange_strong(last, t);
+                else if (t - last >= 5000 && s_last.compare_exchange_strong(last, t))
+                {
+                    const char *names = "PCTBSA";
+                    uint64_t total = 0;
+                    std::vector<std::pair<uint64_t, int>> rows;
+                    for (int i = 0; i < 6 * 512; ++i)
+                    {
+                        const uint64_t ns = s_ns[i].exchange(0u);
+                        const uint64_t jobs = s_jobs[i].exchange(0u);
+                        total += ns;
+                        if (ns)
+                            rows.push_back({ns, i | static_cast<int>(std::min<uint64_t>(jobs / 5u, 0xFFFFFu) << 12)});
+                    }
+                    std::sort(rows.rbegin(), rows.rend());
+                    const double secs = (t - last) / 1000.0;
+                    std::fprintf(stderr, "[runstats] busy=%.1f%%", 100.0 * total / 1e9 / secs);
+                    for (size_t i = 0; i < rows.size() && i < 400; ++i)
+                    {
+                        const int b = rows[i].second & 0xFFF;
+                        std::fprintf(stderr, " %c%d=%.1f%%(%d/s)", names[b / 512], b % 512, 100.0 * rows[i].first / 1e9 / secs, rows[i].second >> 12);
+                    }
+                    std::fprintf(stderr, "\n");
+                }
+            }
+            if (runKey[0])
+            {
+                const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+                std::lock_guard<std::mutex> lock(g_primStatsMutex);
+                g_primStats[runKey] += ns / 1000u;
+            }
+            if (!stats)
+                return;
+            GSStatCounters &c = gsStats();
+            c.runnerNs[kind].fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()),
+                                       std::memory_order_relaxed);
+            c.runnerJobs[kind].fetch_add(1u, std::memory_order_relaxed);
+            c.runnerPrims[kind].fetch_add(prims, std::memory_order_relaxed);
+        }
+    } record{stats, kind, prims, started, runKey, runBucket};
+    // [legendia] Runs on the serial runner (or on the GS thread in drain()): what came before the batch (a TEXFLUSH,
+    // a palette load's cache move), then the batch in order with any palette load and TEXFLUSH at their places.
+    if (job.leadInvalidate)
+        m_texturePageCache.Invalidate();
+    if (job.leadClutPage != UINT32_MAX)
+        ApplyClutReadUnlocked(job.leadClutPage);
+    if (job.capture)
+    {
+        CaptureVramUnlocked(job.display);
+        m_capturesQueued.fetch_sub(1u, std::memory_order_acq_rel);
+        return;
+    }
+    if (job.clutLoad)
+    {
+        LoadClutInOrderUnlocked(job.tex0, job.texclut, m_texturePageCache);
+        return;
+    }
+    if (job.transferKind == 1u)
+    {
+        BeginTransferUnlocked(job.transfer);
+        return;
+    }
+    if (job.transferKind == 2u)
+    {
+        UploadImageUnlocked(job.data.data(), static_cast<uint32_t>(job.data.size()));
+        return;
+    }
+    if (job.bands && DrawBandsJob(job))
+        return;
+    if (job.bands)
+        kind = 4;
+    size_t event = 0u;
+    for (size_t i = 0; i < job.prims.size(); ++i)
+    {
+        for (; event < job.events.size() && job.events[event].index == i; ++event)
+            ApplyBatchEventUnlocked(job.events[event]);
+        const int32_t clutIndex = job.clutIndex[i];
+        DrawPrimitive(job.prims[i], clutIndex >= 0 ? job.cluts[static_cast<size_t>(clutIndex)].data() : nullptr, job.batched);
+    }
+    for (; event < job.events.size(); ++event)
+        ApplyBatchEventUnlocked(job.events[event]);
+    if (job.invalidateAfter)
+        m_texturePageCache.Invalidate();
+}
+
+bool GSCpuBackend::DrawBandsJob(SerialJob &job)
+{
+    // [legendia] On the serial runner, at the batch's turn: what FlushPendingAsyncUnlocked, LaunchInFlight and
+    // WaitInFlightUnlocked do for an untracked batch on the GS thread, with the runner's own InFlight. Bands read
+    // pages in place, which matches a copied page only if VRAM still holds its bytes; otherwise (false) the batch is
+    // drawn serially, with a palette load's cache move at its place.
+    uint32_t livePage = 0u;
+    if (!m_texturePageCache.LivePage(livePage) && m_texturePageCache.CachedPage(livePage))
+    {
+        if (!m_texturePageCache.MatchesVram(m_vram))
+            return false;
+        m_texturePageCache.MakeLive();
+    }
+    // [legendia] Palette loads inside the batch run now, in order, each read through a cache of its own (the batch
+    // writes none of their pages, and the cache holds no stale copy, so they read what they would at their place),
+    // and the primitives that take the runner's palette (-2) get it as it is at theirs. Each load becomes the cache
+    // move it makes.
+    bool lazyPalettes = false;
+    for (const BatchEvent &event : job.events)
+        lazyPalettes = lazyPalettes || event.kind == BatchEvent::kClutLoad;
+    for (size_t i = 0; i < job.clutIndex.size() && !lazyPalettes; ++i)
+        lazyPalettes = job.clutIndex[i] == -2;
+    if (lazyPalettes)
+    {
+        thread_local GSMem::TexturePageCache scratch;
+        auto runLoads = [&](size_t &event, size_t index)
+        {
+            for (; event < job.events.size() && job.events[event].index == index; ++event)
+            {
+                BatchEvent &load = job.events[event];
+                if (load.kind != BatchEvent::kClutLoad)
+                    continue;
+                scratch.Invalidate();
+                scratch.SetCopyOnMiss(false);
+                uint32_t page = UINT32_MAX;
+                if (!LoadClutInOrderUnlocked(load.tex0, load.texclut, scratch) || !scratch.CachedPage(page))
+                    page = UINT32_MAX;
+                load.kind = BatchEvent::kClutMove;
+                load.page = page;
+            }
+        };
+        size_t event = 0u;
+        uint64_t expandedGeneration = UINT64_MAX;
+        uint64_t expandedKey = UINT64_MAX;
+        int32_t expandedIndex = -1;
+        for (size_t i = 0; i < job.prims.size(); ++i)
+        {
+            runLoads(event, i);
+            if (job.clutIndex[i] != -2)
+                continue;
+            const GSDrawState &state = job.prims[i].state;
+            const auto &tex = state.context.tex0;
+            const uint64_t key = (static_cast<uint64_t>(tex.cpsm) << 0u) | (static_cast<uint64_t>(tex.csm) << 8u) |
+                                 (static_cast<uint64_t>(tex.csa) << 16u) | (static_cast<uint64_t>(tex.psm) << 24u) |
+                                 (static_cast<uint64_t>(state.texa.ta0) << 32u) | (static_cast<uint64_t>(state.texa.ta1) << 40u) |
+                                 (static_cast<uint64_t>(state.texa.aem ? 1u : 0u) << 48u);
+            if (expandedIndex < 0 || expandedGeneration != m_clutGeneration || expandedKey != key)
+            {
+                job.cluts.emplace_back();
+                ExpandClut(state, job.cluts.back().data());
+                expandedGeneration = m_clutGeneration;
+                expandedKey = key;
+                expandedIndex = static_cast<int32_t>(job.cluts.size() - 1u);
+            }
+            job.clutIndex[i] = expandedIndex;
+        }
+        runLoads(event, job.prims.size());
+    }
+
+    InFlight &f = m_runnerInflight;
+    if (m_texturePageCache.LivePage(livePage) && job.writePages.test((livePage / GSMem::TexturePageCache::kPageSize) % 512u))
+        m_texturePageCache.Snapshot(m_vram);
+    f.cachedBefore = UINT32_MAX;
+    m_texturePageCache.CachedPage(f.cachedBefore);
+    if (!m_workers || m_workers->participants() != RasterParticipants())
+        m_workers = std::make_unique<RasterWorkers>(RasterParticipants());
+    const uint32_t bands = m_workers->participants() * kBandsPerWorker;
+    BalanceRows(job.weights, bands, f.bands);
+    OrderBands(job.weights, f.bands, f.order);
+    f.tracked = false;
+    f.kept = job.texturePages & job.writePages;
+    if (m_bandCaches.size() < bands)
+        m_bandCaches.resize(bands);
+    for (uint32_t i = 0; i < bands; ++i)
+        m_bandCaches[i].ResetForBand(false);
+    f.traces.assign(bands, RasterTrace{});
+    f.bandStats.assign(gsStatsEnabled() ? bands : 0u, RasterStats{});
+    f.prims.swap(job.prims);
+    f.cluts.swap(job.cluts);
+    f.clutIndex.swap(job.clutIndex);
+    f.primRows.swap(job.rows);
+    f.clutReadIndex = 0u;
+    f.next.store(0u, std::memory_order_relaxed);
+    f.job = [this, bands](uint32_t)
+    {
+        for (uint32_t i = m_runnerInflight.next.fetch_add(1u, std::memory_order_relaxed); i < bands;
+             i = m_runnerInflight.next.fetch_add(1u, std::memory_order_relaxed))
+            RasterizeInFlightBand(m_runnerInflight, m_runnerInflight.order[i]);
+    };
+    f.active = true;
+    f.inlineBand = false;
+    m_workers->start(&f.job);
+    m_workers->finish();
+    f.active = false;
+    for (uint32_t i = 0; i < f.bandStats.size(); ++i)
+        AddRasterStats(f.bandStats[i]);
+    // [legendia] Drawn in order, the cache ends on the page of the last texel read (the last sampled pixel, in
+    // primitive then raster order, which one band drew), unless a cache event came after it: then the last event
+    // decides (a palette load's page, or empty after a TEXFLUSH). The cache held no stale copy, so a page loaded
+    // in place stands for one copied when read.
+    {
+        int best = -1;
+        for (uint32_t i = 0; i < f.traces.size(); ++i)
+        {
+            const RasterTrace &trace = f.traces[i];
+            if (!trace.sampled)
+                continue;
+            if (best < 0)
+            {
+                best = static_cast<int>(i);
+                continue;
+            }
+            const RasterTrace &current = f.traces[static_cast<size_t>(best)];
+            if (trace.primitive > current.primitive ||
+                (trace.primitive == current.primitive && (trace.y > current.y || (trace.y == current.y && trace.x > current.x))))
+                best = static_cast<int>(i);
+        }
+        uint32_t lastPage = 0u;
+        const BatchEvent *last = job.events.empty() ? nullptr : &job.events.back();
+        if (best >= 0 && (!last || f.traces[static_cast<size_t>(best)].primitive >= last->index))
+        {
+            if (m_bandCaches[static_cast<size_t>(best)].CachedPage(lastPage))
+                m_texturePageCache.SetLivePage(lastPage);
+        }
+        else if (last && last->kind == BatchEvent::kTexflush)
+        {
+            m_texturePageCache.Invalidate();
+        }
+        else if (last && last->kind == BatchEvent::kClutMove)
+        {
+            ApplyClutReadUnlocked(last->page);
+        }
+    }
+    // The batch's vectors go back to the job, which frees them with the queue.
+    f.prims.swap(job.prims);
+    f.cluts.swap(job.cluts);
+    f.clutIndex.swap(job.clutIndex);
+    f.primRows.swap(job.rows);
+    return true;
 }
 
 void GSCpuBackend::LaunchInFlight(bool tracked, bool inlineBand)
@@ -1368,19 +2623,18 @@ void GSCpuBackend::LaunchInFlight(bool tracked, bool inlineBand)
     {
         for (uint32_t i = m_inflight.next.fetch_add(1u, std::memory_order_relaxed); i < bands;
              i = m_inflight.next.fetch_add(1u, std::memory_order_relaxed))
-            RasterizeInFlightBand(m_inflight.order[i]);
+            RasterizeInFlightBand(m_inflight, m_inflight.order[i]);
     };
     f.active = true;
     f.inlineBand = inlineBand;
     if (inlineBand)
-        RasterizeInFlightBand(0u);
+        RasterizeInFlightBand(m_inflight, 0u);
     else
         m_workers->start(&f.job);
 }
 
-void GSCpuBackend::RasterizeInFlightBand(uint32_t index)
+void GSCpuBackend::RasterizeInFlightBand(const InFlight &f, uint32_t index)
 {
-    const InFlight &f = m_inflight;
     RasterContext raster{};
     raster.rowBegin = f.bands[index].begin;
     raster.rowEnd = f.bands[index].end;
@@ -1494,11 +2748,10 @@ void GSCpuBackend::FinishTracked()
     m_texturePageCache.SetCopy(m_pageRebuildScratch.data(), lastPage);
 }
 
-void GSCpuBackend::FinishUntracked()
+void GSCpuBackend::FinishUntracked(const InFlight &f)
 {
     // Sequentially, the cache would end on the page of the last texel read: the last sampled pixel in
     // primitive then raster order, which lies on exactly one band.
-    const InFlight &f = m_inflight;
     const std::vector<RasterTrace> &traces = f.traces;
     int best = -1;
     for (uint32_t i = 0; i < traces.size(); ++i)
@@ -1527,7 +2780,9 @@ void GSCpuBackend::FinishUntracked()
 namespace
 {
     // Bounds the backlog: the producer waits rather than queueing several frames of geometry.
-    constexpr size_t kMaxQueuedCommands = 2048u;
+    // [legendia] A field frame submits ~40,000 primitives; 2048 queued commands made the EE (VU1 work) and the GS
+    // thread take turns waiting on each other. Room for about a frame lets them overlap.
+    constexpr size_t kMaxQueuedCommands = 131072u;
 }
 
 void GSCpuBackend::SetAsync(bool enabled)
@@ -1607,7 +2862,8 @@ void GSCpuBackend::RunQueue()
     ThreadNaming::SetCurrentThreadName("GSThread");
     for (;;)
     {
-        std::deque<Command> work;
+        std::vector<Command> &work = m_work;
+        work.clear(); // keeps the capacity
         {
             std::unique_lock<std::mutex> lock(m_queueMutex);
             GSStatTimer idleTimer(kTimeIdle);
@@ -1617,6 +2873,9 @@ void GSCpuBackend::RunQueue()
             work.swap(m_queue);
         }
         m_queueProgress.notify_all();
+        // [legendia] Completed commands are counted once per batch: waiters are woken only after the batch anyway,
+        // and a lock per command (~40,000 per frame) cost ~8 % of this thread.
+        uint64_t completed = 0u;
         for (Command &command : work)
         {
             try
@@ -1628,19 +2887,25 @@ void GSCpuBackend::RunQueue()
                 // Nothing on this thread may unwind past the queue, or readers would wait forever.
                 std::cerr << "[GS] command " << static_cast<int>(command.kind) << " failed on the GS thread: " << error.what() << std::endl;
             }
-            // Readers wait on completed commands, so batches still queued would hold them up needlessly.
-            std::lock_guard<std::mutex> lock(m_queueMutex);
-            ++m_queueCompleted;
+            ++completed;
         }
         bool idle = false;
         {
             std::lock_guard<std::mutex> lock(m_queueMutex);
+            m_queueCompleted += completed;
             idle = m_queue.empty();
         }
         m_queueProgress.notify_all();
-        // Nothing else to do: rasterize what is batched now instead of when someone next reads.
+        // Nothing else to do: rasterize what is batched now instead of when someone next reads. [legendia] Only
+        // started (queued for the serial runner or launched): waiting here kept new commands waiting too. And only
+        // when the runner has run out of work: this thread now keeps ahead of the EE, so flushing whenever the
+        // command queue ran dry cut batches into a few primitives each.
         if (idle)
-            FlushNow();
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (!m_serialQueued || m_serialRunner->idle())
+                FlushPendingAsyncUnlocked(FlushReason::Idle);
+        }
         if (gsStatsEnabled())
             printGsStatsIfDue();
     }
@@ -1900,6 +3165,101 @@ void GSCpuBackend::SubmitNow(const GSPrimitiveBatch &batch)
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_vram || batch.vertexCount == 0u)
         return;
+    {
+        // [legendia] debug: PS2X_GS_SUBMIT_SPRITE_LOG=N logs submitted textured sprites N..N+99
+        static const long s_from = []()
+        {
+            const char *v = std::getenv("PS2X_GS_SUBMIT_SPRITE_LOG");
+            return v ? std::atol(v) : -1L;
+        }();
+        static long s_idx = 0;
+        if (s_from >= 0 && batch.state.prim.tme && batch.state.prim.type == 6)
+        {
+            const long idx = s_idx++;
+            if (idx >= s_from && idx < s_from + 100)
+            {
+                const auto &c = batch.state.context;
+                const auto &a = batch.vertices[0];
+                const auto &b = batch.vertices[1];
+                std::cout << "[gs:sub-sprite] #" << idx << " fst=" << static_cast<uint32_t>(batch.state.prim.fst)
+                          << " tbp0=" << c.tex0.tbp0 << " tex1=0x" << std::hex << c.tex1 << " clamp=0x" << c.clamp
+                          << " alpha=0x" << c.alpha << std::dec << " xy0=(" << a.x << "," << a.y << ") xy1=(" << b.x
+                          << "," << b.y << ") uv0=(" << a.u / 16.0 << "," << a.v / 16.0 << ") uv1=(" << b.u / 16.0 << ","
+                          << b.v / 16.0 << ") st0=(" << a.s << "," << a.t << ") st1=(" << b.s << "," << b.t << ") q=" << a.q
+                          << " ofx=" << c.xyoffset.ofx / 16.0 << std::endl;
+            }
+        }
+    }
+    {
+        // [legendia] debug: PS2X_GS_SUBMIT_FBP=<fbp> logs the first 60 primitives drawn to that frame buffer
+        static const long s_fbp = []()
+        {
+            const char *v = std::getenv("PS2X_GS_SUBMIT_FBP");
+            return v ? std::atol(v) : -1L;
+        }();
+        static int s_n = 0;
+        if (s_fbp >= 0 && static_cast<long>(batch.state.context.frame.fbp) == s_fbp && s_n < 60)
+        {
+            ++s_n;
+            std::cout << "[gs:sub-fbp] type=" << static_cast<int>(batch.state.prim.type) << " tme=" << batch.state.prim.tme
+                      << " abe=" << batch.state.prim.abe << " iip=" << batch.state.prim.iip << " alpha=0x" << std::hex
+                      << batch.state.context.alpha << " test=0x" << batch.state.context.test << " fbmsk=0x"
+                      << batch.state.context.frame.fbmsk << std::dec;
+            for (uint32_t i = 0; i < batch.vertexCount && i < 3; ++i)
+            {
+                const auto &v = batch.vertices[i];
+                std::cout << " v" << i << "=(" << (v.x - batch.state.context.xyoffset.ofx / 16.0f) << ","
+                          << (v.y - batch.state.context.xyoffset.ofy / 16.0f) << " rgba=" << int(v.r) << "," << int(v.g)
+                          << "," << int(v.b) << "," << int(v.a) << ")";
+            }
+            std::cout << std::endl;
+        }
+    }
+    {
+        // [legendia] debug: PS2X_GS_LOG_AT_FRAME=<presented frame> [+ PS2X_GS_LOG_FBP=<fbp>] logs every primitive of that frame
+        extern std::atomic<uint64_t> g_legendiaPresentedFrames;
+        static const long long s_logFrame = []() { const char *v = std::getenv("PS2X_GS_LOG_AT_FRAME"); return v ? std::atoll(v) : -1LL; }();
+        static const long s_logFbp = []() { const char *v = std::getenv("PS2X_GS_LOG_FBP"); return v ? std::atol(v) : -1L; }();
+        // PS2X_GS_LOG_EVERY=<n> logs every n-th presented frame from PS2X_GS_LOG_AT_FRAME on (use with PS2X_GS_LOG_FBP).
+        static const long long s_logEvery = []() { const char *v = std::getenv("PS2X_GS_LOG_EVERY"); return v ? std::atoll(v) : 0LL; }();
+        const long long presentedNow = static_cast<long long>(g_legendiaPresentedFrames.load(std::memory_order_relaxed));
+        // PS2X_GS_LOG_COUNT=<n> logs n consecutive presented frames from PS2X_GS_LOG_AT_FRAME (a whole guest frame
+        // spans several presented frames when the game runs below full speed).
+        static const long long s_logCount = []() { const char *v = std::getenv("PS2X_GS_LOG_COUNT"); return v ? std::atoll(v) : 1LL; }();
+        const bool logThisFrame = (presentedNow >= s_logFrame && presentedNow < s_logFrame + s_logCount) ||
+                                  (s_logEvery > 0 && s_logFrame >= 0 && presentedNow >= s_logFrame && (presentedNow - s_logFrame) % s_logEvery == 0);
+        if (s_logFrame >= 0 && logThisFrame &&
+            (s_logFbp < 0 || static_cast<long>(batch.state.context.frame.fbp) == s_logFbp))
+        {
+            const auto &c = batch.state.context;
+            std::cout << "[gs:frame-prim] f=" << presentedNow << " type=" << int(batch.state.prim.type) << " tme=" << batch.state.prim.tme << " abe=" << batch.state.prim.abe
+                      << " fst=" << batch.state.prim.fst << " fbp=" << c.frame.fbp << " tbp0=" << c.tex0.tbp0 << " tpsm=0x" << std::hex << int(c.tex0.psm)
+                      << " tcc=" << int(c.tex0.tcc) << " tfx=" << int(c.tex0.tfx) << " alpha=0x" << c.alpha << " test=0x" << c.test << " fbmsk=0x" << c.frame.fbmsk
+                      << " tex1=0x" << c.tex1 << " clamp=0x" << c.clamp << std::dec << " fbw=" << c.frame.fbw << " tbw=" << int(c.tex0.tbw)
+                      << " tw=" << int(c.tex0.tw) << " th=" << int(c.tex0.th) << " cbp=" << c.tex0.cbp << " cpsm=0x" << std::hex << int(c.tex0.cpsm)
+                      << " csm=" << int(c.tex0.csm) << " csa=" << int(c.tex0.csa) << " fpsm=0x" << int(c.frame.psm) << std::dec;
+            for (uint32_t i = 0; i < batch.vertexCount && i < 2; ++i)
+            {
+                const auto &v = batch.vertices[i];
+                std::cout << " v" << i << "=(" << (v.x - c.xyoffset.ofx / 16.0f) << "," << (v.y - c.xyoffset.ofy / 16.0f) << " uv=" << v.u / 16.0 << "," << v.v / 16.0
+                          << " rgba=" << int(v.r) << "," << int(v.g) << "," << int(v.b) << "," << int(v.a) << ")";
+            }
+            std::cout << std::endl;
+        }
+    }
+    if (primStatsEnabled()) // [legendia] all submitted primitives
+    {
+        const auto &c = batch.state.context;
+        char key[256];
+        std::snprintf(key, sizeof(key), "type=%u tme=%u abe=%u fbp=%u fbw=%u fpsm=0x%x tbp0=%u tpsm=0x%x tw=%u th=%u fbmsk=0x%x test=0x%llx",
+                      static_cast<unsigned>(batch.state.prim.type), static_cast<unsigned>(batch.state.prim.tme),
+                      static_cast<unsigned>(batch.state.prim.abe), static_cast<unsigned>(c.frame.fbp),
+                      static_cast<unsigned>(c.frame.fbw), static_cast<unsigned>(c.frame.psm), static_cast<unsigned>(c.tex0.tbp0),
+                      static_cast<unsigned>(c.tex0.psm), static_cast<unsigned>(c.tex0.tw), static_cast<unsigned>(c.tex0.th),
+                      static_cast<unsigned>(c.frame.fbmsk), static_cast<unsigned long long>(c.test));
+        std::lock_guard<std::mutex> statsLock(g_primStatsMutex);
+        ++g_primStats[key];
+    }
     if (gsStatsEnabled())
     {
         gsStats().prims[batch.state.prim.type & 7u].fetch_add(1u, std::memory_order_relaxed);
@@ -1915,6 +3275,48 @@ void GSCpuBackend::SubmitNow(const GSPrimitiveBatch &batch)
 void GSCpuBackend::LoadClutNow(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    // [legendia] A run of alone primitives reads through the cache as it draws, so the load comes after it.
+    if (m_pendingSerialOnly && !m_pending.empty())
+        FlushPendingAsyncUnlocked(FlushReason::Clut);
+    if (m_serialQueued && !m_inflight.active && !m_pendingTracked)
+    {
+        if (!m_clutQueued && LoadClutBehindQueueUnlocked(tex0, texclut))
+            return;
+        // [legendia] The load reads what queued jobs still write (typically the palette just uploaded), or the
+        // palette state already went to the runner: the load is queued too, after the pending primitives, and the
+        // runner owns the palette state until the next drain. Primitives queued meanwhile take their palette from
+        // it when drawn (clutIndex -2, see capturePendingClut); a palette load always ends their batch first.
+        // Inside a pending batch the load stays at its place (m_pendingClutLoads): the runner performs it there
+        // (DrawSerialJob), or before the bands when they draw the batch (DrawBandsJob), which is valid while the
+        // batch does not write the palette's pages and the cache holds no stale copy.
+        const uint32_t sourceWidth = tex0.csm == 0u ? 1u : std::max<uint32_t>(texclut.cbw, 1u);
+        const uint32_t maxX = tex0.csm == 0u ? 15u : (static_cast<uint32_t>(texclut.cou) << 4u) + 255u;
+        const uint32_t maxY = tex0.csm == 0u ? 15u : texclut.cov;
+        if (!m_pending.empty() && anyPage(m_pendingWritePages, pageSpan(tex0.cbp, sourceWidth, tex0.cpsm, 0u, 0u, maxX, maxY)))
+            FlushPendingAsyncUnlocked(FlushReason::Clut);
+        if (!m_inflight.active && m_serialQueued)
+        {
+            if (m_pending.empty())
+            {
+                SerialJob job;
+                job.clutLoad = true;
+                job.tex0 = tex0;
+                job.texclut = texclut;
+                PushSerialJobUnlocked(std::move(job));
+            }
+            else
+            {
+                m_pendingClutReadIndex = m_pending.size();
+                AddPendingEventUnlocked(BatchEvent::kClutLoad, UINT32_MAX, &tex0, &texclut);
+            }
+            m_clutQueued = true;
+            if (gsStatsEnabled())
+                gsStats().drains[6].fetch_add(1u, std::memory_order_relaxed);
+            return;
+        }
+    }
+    if (gsStatsEnabled())
+        gsStats().drains[!m_pending.empty() ? 0 : m_inflight.active ? 1 : 2].fetch_add(1u, std::memory_order_relaxed);
     // The load reads VRAM through the texture cache, which a batch in flight still draws and settles.
     WaitInFlightUnlocked();
     if (!m_pending.empty())
@@ -1968,10 +3370,206 @@ void GSCpuBackend::LoadClutNow(const GSTex0Reg &tex0, const GSTexClutReg &texclu
         FlushPendingUnlocked(FlushReason::Clut);
     LoadClutUnlocked(tex0, texclut);
     if (readsVram)
+    {
         m_pendingClutReadIndex = m_pending.size();
+        // [legendia] Where the load left the cache: drawn in order, the queued primitives before the load read
+        // first and the cache then moves here (see ApplyClutReadUnlocked).
+        if (!m_texturePageCache.CachedPage(m_pendingClutPage))
+            m_pendingClutPage = UINT32_MAX;
+        if (!m_pending.empty())
+            AddPendingEventUnlocked(BatchEvent::kClutMove, m_pendingClutPage);
+    }
+}
+
+void GSCpuBackend::AddPendingEventUnlocked(uint8_t kind, uint32_t page, const GSTex0Reg *tex0, const GSTexClutReg *texclut)
+{
+    // [legendia] A cache event inside the pending batch, before the primitive at m_pending.size(), in stream order.
+    BatchEvent event;
+    event.index = m_pending.size();
+    event.kind = kind;
+    event.page = page;
+    if (tex0)
+        event.tex0 = *tex0;
+    if (texclut)
+        event.texclut = *texclut;
+    m_pendingEvents.push_back(event);
+}
+
+void GSCpuBackend::ApplyBatchEventUnlocked(const BatchEvent &event)
+{
+    // [legendia] An event at its place in a serial draw.
+    switch (event.kind)
+    {
+    case BatchEvent::kTexflush:
+        m_texturePageCache.Invalidate();
+        break;
+    case BatchEvent::kClutMove:
+        ApplyClutReadUnlocked(event.page);
+        break;
+    case BatchEvent::kClutLoad:
+        LoadClutInOrderUnlocked(event.tex0, event.texclut, m_texturePageCache);
+        break;
+    default:
+        break;
+    }
+}
+
+void GSCpuBackend::ApplyClutReadUnlocked(uint32_t clutPage)
+{
+    // [legendia] What the palette load's reads did to the cache at its place in the stream: a read of another page
+    // loads that page (in place, nothing being drawn), a read of the cached page leaves it as it is.
+    uint32_t page = 0u;
+    if (clutPage != UINT32_MAX && (!m_texturePageCache.CachedPage(page) || page != clutPage))
+        m_texturePageCache.SetLivePage(clutPage);
+}
+
+bool GSCpuBackend::LoadClutBehindQueueUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+{
+    // [legendia] A palette load behind queued serial jobs, without waiting for them. The load reads VRAM through
+    // the texture cache. It reads the same values now as after the jobs when no queued job writes its pages and
+    // the cache held no stale copy of its pages when the queue started: a copy made during the jobs held VRAM as it
+    // was then, and VRAM of pages no queued job writes is still the same. The loaded
+    // palette only feeds primitives queued later (queued ones captured theirs); the jobs never read m_clut. The
+    // cache move of the load's reads is queued after the jobs (ApplyClutReadUnlocked), as a serial draw sees it,
+    // or applied inside the pending batch at the load's place. Pending primitives must not write its pages either.
+    if (!m_vram)
+        return false;
+    if (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm))
+        return true; // the load does nothing
+    const uint32_t sourceWidth = tex0.csm == 0u ? 1u : std::max<uint32_t>(texclut.cbw, 1u);
+    const uint32_t maxX = tex0.csm == 0u ? 15u : (static_cast<uint32_t>(texclut.cou) << 4u) + 255u;
+    const uint32_t maxY = tex0.csm == 0u ? 15u : texclut.cov;
+    const PageSpan source = pageSpan(tex0.cbp, sourceWidth, tex0.cpsm, 0u, 0u, maxX, maxY);
+    if (anyPage(m_pendingWritePages, source))
+    {
+        if (gsStatsEnabled())
+            gsStats().drains[0].fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    if (anyPage(m_queuedWritePages, source) || (m_queueStalePage != UINT32_MAX && spanHasPage(source, m_queueStalePage)))
+    {
+        if (gsStatsEnabled())
+            gsStats().drains[anyPage(m_queuedWritePages, source) ? 3 : 4].fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    if (gsStatsEnabled())
+        gsStats().drains[5].fetch_add(1u, std::memory_order_relaxed);
+    switch (tex0.cld)
+    {
+    case 0u:
+    case 6u:
+    case 7u:
+        return true;
+    case 1u:
+        break;
+    case 2u:
+        m_clutCbp[0] = tex0.cbp;
+        break;
+    case 3u:
+        m_clutCbp[1] = tex0.cbp;
+        break;
+    case 4u:
+        if (m_clutCbp[0] == tex0.cbp)
+            return true;
+        m_clutCbp[0] = tex0.cbp;
+        break;
+    case 5u:
+        if (m_clutCbp[1] == tex0.cbp)
+            return true;
+        m_clutCbp[1] = tex0.cbp;
+        break;
+    default:
+        return true;
+    }
+    const bool readsVram = tex0.cpsm == GS_PSM_CT16 || tex0.cpsm == GS_PSM_CT16S || tex0.cpsm == GS_PSM_CT32 || tex0.cpsm == GS_PSM_CT24;
+    if (!readsVram)
+        return true;
+    // Read in place through a cache of its own, which ends on the page the real one would end on.
+    thread_local GSMem::TexturePageCache scratch;
+    scratch.Invalidate();
+    scratch.SetCopyOnMiss(false);
+    LoadClutUnlocked(tex0, texclut, scratch);
+    uint32_t page = UINT32_MAX;
+    if (!scratch.CachedPage(page))
+        page = UINT32_MAX;
+    if (m_pending.empty())
+    {
+        SerialJob job;
+        job.leadClutPage = page;
+        PushSerialJobUnlocked(std::move(job));
+    }
+    else
+    {
+        // Between pending primitives: the batch applies the cache move at its place (the serial runner in
+        // DrawSerialJob; before launching bands, as the move came before them, see FlushPendingAsyncUnlocked).
+        m_pendingClutReadIndex = m_pending.size();
+        AddPendingEventUnlocked(BatchEvent::kClutMove, page);
+    }
+    const bool pendingBehind = !m_pending.empty();
+    if (batchVerify().enabled)
+    {
+        // PS2X_GS_VERIFY: the load done the usual way after the jobs must give the same palette and cache page.
+        const std::array<uint16_t, 512> early = m_clut;
+        WaitInFlightUnlocked();
+        GSMem::TexturePageCache check = m_texturePageCache;
+        uint32_t pageNow = 0u, pageCheck = 0u;
+        const bool cachedNow = m_texturePageCache.CachedPage(pageNow);
+        LoadClutUnlocked(tex0, texclut, check);
+        const bool cachedCheck = check.CachedPage(pageCheck);
+        static uint64_t s_checked = 0u, s_mismatches = 0u;
+        ++s_checked;
+        if (early != m_clut || (!pendingBehind && (cachedNow != cachedCheck || (cachedNow && pageNow != pageCheck))))
+        {
+            if (++s_mismatches <= 10u)
+                std::fprintf(stderr, "[gs verify] early palette load differs: cbp=%u cpsm=0x%x clut=%d page %u/%u\n",
+                             static_cast<unsigned>(tex0.cbp), static_cast<unsigned>(tex0.cpsm), early != m_clut ? 1 : 0, pageNow, pageCheck);
+        }
+        if ((s_checked % 5000u) == 0u)
+            std::fprintf(stderr, "[gs verify] early palette loads checked=%llu mismatches=%llu\n", static_cast<unsigned long long>(s_checked),
+                         static_cast<unsigned long long>(s_mismatches));
+    }
+    return true;
 }
 
 void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+{
+    LoadClutUnlocked(tex0, texclut, m_texturePageCache);
+}
+
+bool GSCpuBackend::LoadClutInOrderUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut, GSMem::TexturePageCache &cache)
+{
+    // [legendia] A queued palette load at its turn on the serial runner, read through cache. True when it read VRAM.
+    if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))
+        return false;
+    switch (tex0.cld)
+    {
+    case 1u:
+        break;
+    case 2u:
+        m_clutCbp[0] = tex0.cbp;
+        break;
+    case 3u:
+        m_clutCbp[1] = tex0.cbp;
+        break;
+    case 4u:
+        if (m_clutCbp[0] == tex0.cbp)
+            return false;
+        m_clutCbp[0] = tex0.cbp;
+        break;
+    case 5u:
+        if (m_clutCbp[1] == tex0.cbp)
+            return false;
+        m_clutCbp[1] = tex0.cbp;
+        break;
+    default:
+        return false;
+    }
+    const bool readsVram = tex0.cpsm == GS_PSM_CT16 || tex0.cpsm == GS_PSM_CT16S || tex0.cpsm == GS_PSM_CT32 || tex0.cpsm == GS_PSM_CT24;
+    LoadClutUnlocked(tex0, texclut, cache);
+    return readsVram;
+}
+
+void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut, GSMem::TexturePageCache &cache)
 {
     const bool fourBit = isFourBitIndexedPsm(tex0.psm);
     const bool sixteenBit = tex0.cpsm == GS_PSM_CT16 || tex0.cpsm == GS_PSM_CT16S;
@@ -2006,7 +3604,7 @@ void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &t
             sourceY = static_cast<uint32_t>(texclut.cov);
         }
 
-        const uint32_t raw = ReadTextureVramUnlocked(tex0.cpsm, tex0.cbp, sourceWidth, sourceX, sourceY); 
+        const uint32_t raw = GSMem::ReadTexture(cache, m_vram, tex0.cpsm, tex0.cbp, sourceWidth, sourceX, sourceY);
         const uint32_t destination = (loadCsm1Suffix ? entry : destinationBase + entry) & (sixteenBit ? 0x1FFu : 0x0FFu);
         if (sixteenBit)
         {
@@ -2029,6 +3627,46 @@ void GSCpuBackend::FlushNow()
 void GSCpuBackend::TextureFlushNow()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    // [legendia] TEXFLUSH only empties the texture cache. Games send thousands per frame, and draining the queue
+    // for each one split 3D frames into tiny batches drawn serially. Inside a pending batch no primitive reads a
+    // page another one writes (QueuePrimitive flushes first), so while the cache holds no copy that differs from
+    // VRAM every read in the batch sees VRAM either way, and only the cache state after the batch can differ:
+    // emptied here, or the last page read by a textured primitive queued after this TEXFLUSH. The batch carries
+    // that (m_pendingTexflush / m_pendingTexflushRead). Tracked batches rely on the cache contents and flush.
+    // [legendia] A run of alone primitives keeps the TEXFLUSH at its place; a serial batch in flight uses the cache.
+    if (m_pendingSerialOnly && !m_pending.empty())
+    {
+        AddPendingEventUnlocked(BatchEvent::kTexflush);
+        return;
+    }
+    // With nothing pending behind queued serial jobs, the TEXFLUSH is queued after them.
+    if (m_pending.empty() && m_serialQueued && !m_inflight.active && !batchVerify().enabled)
+    {
+        SerialJob job;
+        job.leadInvalidate = true;
+        PushSerialJobUnlocked(std::move(job));
+        if (gsStatsEnabled())
+            gsStats().drains[7].fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    // [legendia] The TEXFLUSH is also kept at its place in the batch (m_pendingEvents), so a batch drawn
+    // serially empties the cache exactly there, whatever the cache held. Bands read VRAM in place and are launched
+    // only while the cache holds no copy that differs from VRAM (else the batch is drawn serially), so for them
+    // only the cache state after the batch matters, as above. Behind queued serial jobs that also holds without
+    // looking at the cache, which they are still using.
+    const bool lazy = !m_pending.empty() && !m_pendingTracked &&
+                      (m_serialQueued ? !m_inflight.active : m_texturePageCache.MatchesVram(m_vram));
+    if (lazy)
+    {
+        if (gsStatsEnabled())
+            gsStats().lazyTexflush.fetch_add(1u, std::memory_order_relaxed);
+        m_pendingTexflush = true;
+        m_pendingTexflushRead = false;
+        AddPendingEventUnlocked(BatchEvent::kTexflush);
+        return;
+    }
+    if (m_serialQueued)
+        WaitInFlightUnlocked();
     const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked(FlushReason::TextureFlush);
     m_texturePageCache.Invalidate();
 }
@@ -2096,12 +3734,34 @@ void GSCpuBackend::CaptureFrameNow(const GSPresentationRequest &display)
 {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        FlushPendingUnlocked(FlushReason::Capture);
         if (!m_vram || m_vramSize == 0u)
             return;
-        m_captureScratch.resize(m_vramSize);
-        std::memcpy(m_captureScratch.data(), m_vram, m_vramSize);
+        // [legendia] Behind queued serial jobs the capture is queued too: the runner copies VRAM at its place in
+        // the stream, and Present treats the GS as behind until it has (m_capturesQueued).
+        if (m_serialQueued || !m_pending.empty())
+        {
+            FlushPendingAsyncUnlocked(FlushReason::Capture);
+            if (m_inflight.active)
+                WaitInFlightUnlocked();
+            if (m_serialQueued)
+            {
+                SerialJob job;
+                job.capture = true;
+                job.display = display;
+                m_capturesQueued.fetch_add(1u, std::memory_order_acq_rel);
+                PushSerialJobUnlocked(std::move(job));
+                return;
+            }
+        }
+        FlushPendingUnlocked(FlushReason::Capture);
+        CaptureVramUnlocked(display);
     }
+}
+
+void GSCpuBackend::CaptureVramUnlocked(const GSPresentationRequest &display)
+{
+    m_captureScratch.resize(m_vramSize);
+    std::memcpy(m_captureScratch.data(), m_vram, m_vramSize);
     std::lock_guard<std::mutex> lock(m_captureMutex);
     m_capturedVram.swap(m_captureScratch);
     m_capturedDisplay = display;
@@ -2110,6 +3770,7 @@ void GSCpuBackend::CaptureFrameNow(const GSPresentationRequest &display)
 GSTransferSnapshot GSCpuBackend::GetTransferSnapshotNow() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    const_cast<GSCpuBackend *>(this)->WaitInFlightUnlocked(); // [legendia] queued transfers update the state
     GSTransferSnapshot result = m_transferState;
     result.localToHostPendingBytes = m_localToHostReadPos < m_localToHostBuffer.size()
                                          ? m_localToHostBuffer.size() - m_localToHostReadPos
@@ -2139,18 +3800,48 @@ void GSCpuBackend::PrepareTexturePageCache(const GSDrawState &state)
     if (state.prim.tme)
     {
         const auto &tex = ctx.tex0;
-        const uint32_t extentU = (ctx.clamp & 0x2u) != 0u ? 1024u : std::max<uint32_t>(state.textureWidth, 1u);
-        const uint32_t extentV = ((ctx.clamp >> 2) & 0x2u) != 0u ? 1024u : std::max<uint32_t>(state.textureHeight, 1u);
-        const PageSpan texture = pageSpan(tex.tbp0, tex.tbw, tex.psm, 0u, 0u, extentU - 1u, extentV - 1u);
+        uint32_t u0 = 0u, u1 = 0u, v0 = 0u, v1 = 0u;
+        textureAxisRange(ctx.clamp, false, state.textureWidth, u0, u1);
+        textureAxisRange(ctx.clamp, true, state.textureHeight, v0, v1);
+        const PageSpan texture = pageSpan(tex.tbp0, tex.tbw, tex.psm, u0, v0, u1, v1);
         copyOnMiss = spansOverlap(texture, frame) || spansOverlap(texture, depth);
     }
     m_texturePageCache.SetCopyOnMiss(copyOnMiss, frame.first, frame.count, depth.first, depth.count);
 }
 
-void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch, const uint32_t *clut)
+
+void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch, const uint32_t *clut, bool batched)
 {
+
     const GSDrawState &state = batch.state;
     const auto &ctx = state.context;
+    {
+        // [legendia] debug: PS2X_GS_SPRITE_LOG=N logs textured sprites N..N+63 with exact coordinates
+        static const long s_spriteLogFrom = []()
+        {
+            const char *v = std::getenv("PS2X_GS_SPRITE_LOG");
+            return v ? std::atol(v) : -1L;
+        }();
+        static std::atomic<long> s_spriteIdx{0};
+        if (s_spriteLogFrom >= 0 && state.prim.tme && ctx.tex0.psm != 0x14u)
+        {
+            const long idx = s_spriteIdx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= s_spriteLogFrom && idx < s_spriteLogFrom + 64)
+            {
+                const auto &a = batch.vertices[0];
+                const auto &b = batch.vertices[1];
+                std::cout << "[gs:sprite] #" << idx << " type=" << static_cast<uint32_t>(state.prim.type) << " fst=" << static_cast<uint32_t>(state.prim.fst)
+                          << " fbp=" << ctx.frame.fbp << " tbp0=" << ctx.tex0.tbp0 << " tbw=" << static_cast<uint32_t>(ctx.tex0.tbw)
+                          << " tpsm=0x" << std::hex << static_cast<uint32_t>(ctx.tex0.psm) << " tex1=0x" << ctx.tex1
+                          << " clamp=0x" << ctx.clamp << std::dec
+                          << " tw=" << static_cast<uint32_t>(ctx.tex0.tw) << " th=" << static_cast<uint32_t>(ctx.tex0.th)
+                          << " xy0=(" << a.x << "," << a.y << ") xy1=(" << b.x << "," << b.y << ")"
+                          << " uv0=(" << a.u / 16.0 << "," << a.v / 16.0 << ") uv1=(" << b.u / 16.0 << "," << b.v / 16.0 << ")"
+                          << " st0=(" << a.s << "," << a.t << "," << a.q << ") st1=(" << b.s << "," << b.t << "," << b.q << ")"
+                          << " ofx=" << ctx.xyoffset.ofx / 16.0 << " ofy=" << ctx.xyoffset.ofy / 16.0 << std::endl;
+            }
+        }
+    }
     PS2_IF_AGRESSIVE_LOGS({
         const uint32_t primitiveIndex = s_debugPrimitiveCount.fetch_add(1u, std::memory_order_relaxed);
         if (primitiveIndex < 64u)
@@ -2267,6 +3958,7 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch, const uint32_t *
     RasterContext raster{};
     raster.cache = &m_texturePageCache;
     raster.clut = clut;
+    raster.batched = batched;
     RasterStats stats;
     if (gsStatsEnabled())
         raster.stats = &stats;
@@ -2414,6 +4106,15 @@ namespace
         }
     }
 
+    // [legendia] SCANMSK: 2 keeps every pixel on an even row from being drawn, 3 every pixel on an odd row (GS manual;
+    // PCSX2 and paraLLEl-GS do the same). Found by scripts/graphics/gscompare: the game draws its frame blend with SCANMSK 2 and
+    // 3 alternating, and we ignored the register.
+    __attribute__((always_inline)) inline bool scanMasked(uint64_t scanmsk, int y)
+    {
+        const uint64_t mode = scanmsk & 3u;
+        return (mode == 2u && (y & 1) == 0) || (mode == 3u && (y & 1) != 0);
+    }
+
     inline void writeTarget(uint32_t psm, uint8_t *pixel, uint32_t value)
     {
         switch (psm)
@@ -2473,6 +4174,8 @@ __attribute__((always_inline)) inline bool GSCpuBackend::WritePixelFor(const Pix
     const GSDrawState &state = *pipe.state;
     const auto &ctx = state.context;
     if (x < ctx.scissor.x0 || x > ctx.scissor.x1 || y < ctx.scissor.y0 || y > ctx.scissor.y1)
+        return false;
+    if (scanMasked(state.scanmsk, y))
         return false;
 
     if (pipe.fge)
@@ -2707,12 +4410,18 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
     const u32 fbp = pipe.fbp;
     const u32 fbw = pipe.fbw;
     const u32 zbp = pipe.zbp;
-    const bool rowInScissor = y >= ctx.scissor.y0 && y <= ctx.scissor.y1;
+    const bool rowInScissor = y >= ctx.scissor.y0 && y <= ctx.scissor.y1 && !scanMasked(state.scanmsk, y);
 
     uint32_t frameOff[SpanPixels::kMax];
     uint32_t depthOff[SpanPixels::kMax];
     uint32_t frameRaw[SpanPixels::kMax];
     uint32_t depthRaw[SpanPixels::kMax];
+    // [legendia] Only what the pixels can use: the destination is read for blending, FBMSK, the destination alpha
+    // test, or an alpha test that may keep the destination alpha (RGB-only writes); depth is read for GEQUAL/GREATER
+    // and addressed when it is read or may be written.
+    const bool frameRead = state.prim.abe || ctx.frame.fbmsk != 0u || pipe.destinationAlphaTestNeedsRead || (ctx.test & 1u) != 0u;
+    const bool depthRead = pipe.ztestMethod >= 2u;
+    const bool depthAddressed = depthRead || !ctx.zbuf.zmask;
     uint8_t mask[SpanPixels::kMax]; // bit0 rgb, bit1 alpha, bit2 depth; 0 skips the pixel
     for (int i = 0; i < n; ++i)
     {
@@ -2733,12 +4442,15 @@ uint32_t GSCpuBackend::WriteSpanFor(const PixelPipeline &pipe, int y, SpanPixels
         const bool inside = rowInScissor && x >= ctx.scissor.x0 && x <= ctx.scissor.x1;
         mask[i] = inside ? static_cast<uint8_t>((writeMask.writeRgb ? 1u : 0u) | (writeMask.writeAlpha ? 2u : 0u) | (writeMask.writeDepth ? 4u : 0u)) : 0u;
         frameOff[i] = GSMem::TargetOffset<static_cast<GSMem::PixelStorageMode>(FramePsm)>(fbp, fbw, static_cast<u32>(x), static_cast<u32>(y));
-        depthOff[i] = GSMem::TargetOffset<static_cast<GSMem::PixelStorageMode>(DepthPsm)>(zbp, fbw, static_cast<u32>(x), static_cast<u32>(y));
+        if (depthAddressed)
+            depthOff[i] = GSMem::TargetOffset<static_cast<GSMem::PixelStorageMode>(DepthPsm)>(zbp, fbw, static_cast<u32>(x), static_cast<u32>(y));
     }
     for (int i = 0; i < n; ++i)
     {
-        frameRaw[i] = readTarget(fpsm, m_vram + frameOff[i]);
-        depthRaw[i] = readTarget(zpsm, m_vram + depthOff[i]);
+        if (frameRead)
+            frameRaw[i] = readTarget(fpsm, m_vram + frameOff[i]);
+        if (depthRead)
+            depthRaw[i] = readTarget(zpsm, m_vram + depthOff[i]);
     }
 
     // Blended colour for every pixel, as if it passes and blends; the ordered loop below decides which
@@ -3080,7 +4792,8 @@ uint32_t GSCpuBackend::SampleTexture(const TextureSampler &sampler, float s, flo
                              PrepareTextureAxis(texVf, texH, sampler.wrapV, sampler.minV, sampler.maxV, sampler.linear));
 }
 
-GSCpuBackend::TextureAxis GSCpuBackend::PrepareTextureAxis(float coordinate, int size, uint8_t mode, uint16_t regionMin, uint16_t regionMax, bool linear)
+// [legendia] Inlined: DrawSprite prepares every column of every sprite through it (a call each was ~3 % of the runner).
+__attribute__((always_inline)) inline GSCpuBackend::TextureAxis GSCpuBackend::PrepareTextureAxis(float coordinate, int size, uint8_t mode, uint16_t regionMin, uint16_t regionMax, bool linear)
 {
     TextureAxis axis{};
     if (!linear)
@@ -3098,6 +4811,13 @@ GSCpuBackend::TextureAxis GSCpuBackend::PrepareTextureAxis(float coordinate, int
 
 __attribute__((always_inline)) inline uint32_t GSCpuBackend::SampleTexel(const TextureSampler &sampler, int u, int v)
 {
+    // [legendia] The two most sampled formats read inline (the same read as the fetcher, without the indirect call).
+    if (sampler.psm == GS_PSM_CT32)
+        return ConvertTexel(sampler, readTexelInline<GSMem::C32, GSMem::PageTableC32>(sampler.cache, m_vram, sampler.tbp0, sampler.tbw,
+                                                                                     static_cast<u32>(u), static_cast<u32>(v)));
+    if (sampler.psm == GS_PSM_T8)
+        return ConvertTexel(sampler, readTexelInline<GSMem::P8, GSMem::PageTableP8>(sampler.cache, m_vram, sampler.tbp0, sampler.tbw,
+                                                                                   static_cast<u32>(u), static_cast<u32>(v)));
     return ConvertTexel(sampler, sampler.fetch(*sampler.cache, m_vram, sampler.tbp0, sampler.tbw, static_cast<u32>(u), static_cast<u32>(v)));
 }
 
@@ -3123,12 +4843,16 @@ __attribute__((always_inline)) inline uint32_t GSCpuBackend::ConvertTexel(const 
     return 0xFFFF00FFu;
 }
 
-uint32_t GSCpuBackend::SampleTextureAxes(const TextureSampler &sampler, const TextureAxis &u, const TextureAxis &v)
+// [legendia] The nearest-texel case inlines into the per-pixel loops; bilinear filtering stays a call.
+__attribute__((always_inline)) inline uint32_t GSCpuBackend::SampleTextureAxes(const TextureSampler &sampler, const TextureAxis &u, const TextureAxis &v)
 {
     if (!sampler.linear)
-    {
         return SampleTexel(sampler, u.c0, v.c0);
-    }
+    return SampleTextureAxesLinear(sampler, u, v);
+}
+
+__attribute__((noinline)) uint32_t GSCpuBackend::SampleTextureAxesLinear(const TextureSampler &sampler, const TextureAxis &u, const TextureAxis &v)
+{
 
     const float fx = u.frac;
     const float fy = v.frac;
@@ -3176,26 +4900,26 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
     const GSVertex &v1 = batch.vertices[1];
     const auto &ctx = state.context;
 
-    int ofx = ctx.xyoffset.ofx >> 4;
-    int ofy = ctx.xyoffset.ofy >> 4;
-
-    int x0 = static_cast<int>(v0.x) - ofx;
-    int y0 = static_cast<int>(v0.y) - ofy;
-    int x1 = static_cast<int>(v1.x) - ofx;
-    int y1 = static_cast<int>(v1.y) - ofy;
+    // [legendia] The GS covers the pixels from ceil(x0) up to, not including, ceil(x1) (and likewise in y), in window
+    // coordinates with the 12.4 offset, so a sprite narrower or lower than a pixel centre step draws nothing. The
+    // rectangle used to start at floor(x0) and to cover at least one pixel: text glyphs at fractional positions moved
+    // a pixel left, and the zero-width or zero-height sprites the dialogue box and font draw left lines and dots.
+    const int rawX0 = static_cast<int>(v0.x * 16.0f) - static_cast<int>(ctx.xyoffset.ofx);
+    const int rawY0 = static_cast<int>(v0.y * 16.0f) - static_cast<int>(ctx.xyoffset.ofy);
+    const int rawX1 = static_cast<int>(v1.x * 16.0f) - static_cast<int>(ctx.xyoffset.ofx);
+    const int rawY1 = static_cast<int>(v1.y * 16.0f) - static_cast<int>(ctx.xyoffset.ofy);
+    const int x0 = (std::min(rawX0, rawX1) + 15) >> 4;
+    const int y0 = (std::min(rawY0, rawY1) + 15) >> 4;
+    const int x1 = (std::max(rawX0, rawX1) + 15) >> 4; // exclusive
+    const int y1 = (std::max(rawY0, rawY1) + 15) >> 4; // exclusive
     u32 z1 = static_cast<u32>(v1.z);
-
-    if (x0 > x1)
-        std::swap(x0, x1);
-    if (y0 > y1)
-        std::swap(y0, y1);
+    if (x0 >= x1 || y0 >= y1)
+        return;
 
     const int unclippedX0 = x0;
     const int unclippedY0 = y0;
-    const int spanX = std::max(1, x1 - x0);
-    const int spanY = std::max(1, y1 - y0);
-    const int unclippedX1 = unclippedX0 + spanX - 1;
-    const int unclippedY1 = unclippedY0 + spanY - 1;
+    const int unclippedX1 = x1 - 1;
+    const int unclippedY1 = y1 - 1;
 
     // If the sprite rectangle is fully outside scissor, nothing should render.
     if (unclippedX1 < ctx.scissor.x0 || unclippedX0 > ctx.scissor.x1 ||
@@ -3225,10 +4949,11 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
         float u0f, v0f, u1f, v1f;
         if (state.prim.fst)
         {
-            u0f = static_cast<float>(v0.u >> 4);
-            v0f = static_cast<float>(v0.v >> 4);
-            u1f = static_cast<float>(v1.u >> 4);
-            v1f = static_cast<float>(v1.v >> 4);
+            // Keep the 4 fractional bits: games offset sprite UVs by half a texel.
+            u0f = static_cast<float>(v0.u) / 16.0f;
+            v0f = static_cast<float>(v0.v) / 16.0f;
+            u1f = static_cast<float>(v1.u) / 16.0f;
+            v1f = static_cast<float>(v1.v) / 16.0f;
         }
         else
         {
@@ -3240,12 +4965,17 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
             v1f = (v1.t / q1) * static_cast<float>(texH);
         }
 
-        float spriteW = static_cast<float>(spanX);
-        float spriteH = static_cast<float>(spanY);
-        if (spriteW < 1.0f)
-            spriteW = 1.0f;
-        if (spriteH < 1.0f)
-            spriteH = 1.0f;
+        // The GS interpolates sprite UVs from the vertex positions (with their subpixel bits) and
+        // samples at the integer pixel position, not at the pixel centre. Scaled sprites such as the
+        // PSMT8->CT32 conversion passes (3 texel rows per pixel row) pick a different texel otherwise.
+        const float vx0f = v0.x - static_cast<float>(ctx.xyoffset.ofx) / 16.0f;
+        const float vy0f = v0.y - static_cast<float>(ctx.xyoffset.ofy) / 16.0f;
+        float spriteWf = (v1.x - v0.x);
+        float spriteHf = (v1.y - v0.y);
+        if (std::fabs(spriteWf) < (1.0f / 16.0f))
+            spriteWf = 1.0f;
+        if (std::fabs(spriteHf) < (1.0f / 16.0f))
+            spriteHf = 1.0f;
 
         // Texel coordinates depend only on the column or the row, so wrap them once per axis
         // with exactly the arithmetic SampleTexture applies to each pixel.
@@ -3273,17 +5003,84 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
         columns.resize(static_cast<size_t>(drawX1 - drawX0 + 1));
         for (int x = drawX0; x <= drawX1; ++x)
         {
-            float tx = (static_cast<float>(x - unclippedX0) + 0.5f) / spriteW;
+            float tx = (static_cast<float>(x) - vx0f) / spriteWf;
             float texUf = u0f + (u1f - u0f) * tx;
             columns[static_cast<size_t>(x - drawX0)] =
                 PrepareTextureAxis(axisCoordinate(texUf, texW), texW, wrapU, minU, maxU, state.linearFilter);
+        }
+
+        // [legendia] Copy sprites (the PSMT8 conversions and palette tricks): decal, nearest texel, no blending, no tests
+        // that can fail, depth untouched, a 32-bit target. Per pixel exactly what the paths below do (the same texel
+        // read through the cache, then the same store), sampled and written in the same order, without the general
+        // pipeline. PS2X_GS_NO_FAST_SPRITE=1 turns it off.
+        static const bool s_noFastSprite = std::getenv("PS2X_GS_NO_FAST_SPRITE") != nullptr;
+        const bool fastPath = !s_noFastSprite && !g_gsGenericOnly && !state.linearFilter && tex.tfx == 1u && !state.prim.abe && !state.prim.fge &&
+                              (ctx.test & 1u) == 0u && ((ctx.test >> 14) & 1u) == 0u && ((ctx.test >> 17) & 3u) == 1u &&
+                              ctx.zbuf.zmask && ctx.frame.psm == GS_PSM_CT32 && raster.undo == nullptr && (state.scanmsk & 2u) == 0u &&
+                              (tex.psm == GS_PSM_T8 || tex.psm == GS_PSM_CT32);
+        if (fastPath)
+        {
+            const TextureSampler sampler = MakeTextureSampler(state, *raster.cache, raster.clut);
+            const uint32_t *clutTable = sampler.clut;
+            if (tex.psm == GS_PSM_CT32 || clutTable)
+            {
+                const u32 fbp = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
+                const u32 fbw = std::max<u32>(ctx.frame.fbw, 1u);
+                const u32 fbmsk = ctx.frame.fbmsk;
+                const u32 fbaBit = (ctx.fba & 0x1ull) != 0ull ? 0x80000000u : 0u;
+                const bool textureAlpha = tex.tcc != 0u;
+                const u32 vertexAlpha = static_cast<u32>(a) << 24;
+                const u32 tbp0 = tex.tbp0;
+                const u32 tbw = tex.tbw;
+                GSMem::TexturePageCache *cache = sampler.cache;
+                const bool indexed = tex.psm == GS_PSM_T8;
+                for (int y = raster.firstRow(drawY0); y <= raster.lastRow(drawY1); ++y)
+                {
+                    float ty = (static_cast<float>(y) - vy0f) / spriteHf;
+                    float texVf = v0f + (v1f - v0f) * ty;
+                    const TextureAxis row = PrepareTextureAxis(axisCoordinate(texVf, texH), texH, wrapV, minV, maxV, false);
+                    const u32 cv = static_cast<u32>(row.c0);
+                    for (int x = drawX0; x <= drawX1; ++x)
+                    {
+                        const u32 cu = static_cast<u32>(columns[static_cast<size_t>(x - drawX0)].c0);
+                        raster.beginSample(y, x);
+                        u32 texel;
+                        if (indexed)
+                            texel = clutTable[static_cast<u8>(readTexelInline<GSMem::P8, GSMem::PageTableP8>(cache, m_vram, tbp0, tbw, cu, cv))];
+                        else
+                            texel = applyTexa(state.texa, GS_PSM_CT32,
+                                              readTexelInline<GSMem::C32, GSMem::PageTableC32>(cache, m_vram, tbp0, tbw, cu, cv));
+                        raster.sampled(y, x);
+                        u32 pixel = (texel & 0x00FFFFFFu) | (textureAlpha ? (texel & 0xFF000000u) : vertexAlpha) | fbaBit;
+                        uint8_t *dst = m_vram + GSMem::TargetOffset<GSMem::C32>(fbp, fbw, static_cast<u32>(x), static_cast<u32>(y));
+                        if (fbmsk != 0u)
+                        {
+                            u32 old;
+                            std::memcpy(&old, dst, sizeof(old));
+                            pixel = (pixel & ~fbmsk) | (old & fbmsk);
+                        }
+                        std::memcpy(dst, &pixel, sizeof(pixel));
+                        ++writtenPixels;
+                    }
+                }
+                if (raster.stats)
+                {
+                    const uint64_t box = static_cast<uint64_t>(raster.lastRow(drawY1) - raster.firstRow(drawY0) + 1) *
+                                         static_cast<uint64_t>(drawX1 - drawX0 + 1);
+                    raster.stats->boxPixels += box;
+                    raster.stats->insidePixels += box;
+                    raster.stats->writtenPixels += writtenPixels;
+                    raster.stats->texSamples += box;
+                }
+                return;
+            }
         }
 
         const PixelPipeline pipe = MakePixelPipeline(state, raster);
         const TextureSampler sampler = MakeTextureSampler(state, *raster.cache, raster.clut);
         for (int y = raster.firstRow(drawY0); y <= raster.lastRow(drawY1); ++y)
         {
-            float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
+            float ty = (static_cast<float>(y) - vy0f) / spriteHf;
             float texVf = v0f + (v1f - v0f) * ty;
             const TextureAxis row = PrepareTextureAxis(axisCoordinate(texVf, texH), texH, wrapV, minV, maxV, state.linearFilter);
 
@@ -3336,30 +5133,44 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
                 continue;
             }
 
-            for (int x = drawX0; x <= drawX1; ++x)
+            // [legendia] Still sampled and written pixel by pixel (a sprite may read what it just wrote), but with
+            // the target formats fixed per row instead of switched per pixel.
+            auto serialRow = [&](auto frameFormat, auto depthFormat)
             {
-                raster.beginSample(y, x);
-                const uint32_t texel = SampleTextureAxes(sampler, columns[static_cast<size_t>(x - drawX0)], row);
-                raster.sampled(y, x);
+                constexpr uint32_t kFrame = decltype(frameFormat)::value;
+                constexpr uint32_t kDepth = decltype(depthFormat)::value;
+                for (int x = drawX0; x <= drawX1; ++x)
+                {
+                    raster.beginSample(y, x);
+                    const uint32_t texel = SampleTextureAxes(sampler, columns[static_cast<size_t>(x - drawX0)], row);
+                    raster.sampled(y, x);
 
-                uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
-                uint8_t tg = static_cast<uint8_t>((texel >> 8) & 0xFF);
-                uint8_t tb = static_cast<uint8_t>((texel >> 16) & 0xFF);
-                uint8_t ta = static_cast<uint8_t>((texel >> 24) & 0xFF);
+                    uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
+                    uint8_t tg = static_cast<uint8_t>((texel >> 8) & 0xFF);
+                    uint8_t tb = static_cast<uint8_t>((texel >> 16) & 0xFF);
+                    uint8_t ta = static_cast<uint8_t>((texel >> 24) & 0xFF);
 
-                const TextureCombineResult color = combineTexture(tex, r, g, b, a, tr, tg, tb, ta);
-                writtenPixels += WritePixel(pipe, x, y, z1, color.r, color.g, color.b, color.a, v1.fog) ? 1u : 0u;
-            }
+                    const TextureCombineResult color = combineTexture(tex, r, g, b, a, tr, tg, tb, ta);
+                    writtenPixels += WritePixelFor<kFrame, kDepth>(pipe, x, y, z1, color.r, color.g, color.b, color.a, v1.fog) ? 1u : 0u;
+                }
+            };
+            dispatchTargetFormats(pipe.fpsm, pipe.zpsm, serialRow);
         }
     }
     else
     {
         const PixelPipeline pipe = MakePixelPipeline(state, raster);
-        for (int y = raster.firstRow(drawY0); y <= raster.lastRow(drawY1); ++y)
+        auto fill = [&](auto frameFormat, auto depthFormat)
         {
-            for (int x = drawX0; x <= drawX1; ++x)
-                writtenPixels += WritePixel(pipe, x, y, z1, r, g, b, a, v1.fog) ? 1u : 0u;
-        }
+            constexpr uint32_t kFrame = decltype(frameFormat)::value;
+            constexpr uint32_t kDepth = decltype(depthFormat)::value;
+            for (int y = raster.firstRow(drawY0); y <= raster.lastRow(drawY1); ++y)
+            {
+                for (int x = drawX0; x <= drawX1; ++x)
+                    writtenPixels += WritePixelFor<kFrame, kDepth>(pipe, x, y, z1, r, g, b, a, v1.fog) ? 1u : 0u;
+            }
+        };
+        dispatchTargetFormats(pipe.fpsm, pipe.zpsm, fill);
     }
     if (raster.stats)
     {
@@ -3599,6 +5410,11 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
             }
             continue;
         }
+        // [legendia] Pixel by pixel as before, with the target formats fixed per row.
+        auto serialRow = [&](auto frameFormat, auto depthFormat)
+        {
+        constexpr uint32_t kFrame = decltype(frameFormat)::value;
+        constexpr uint32_t kDepth = decltype(depthFormat)::value;
         for (int x = spanX0; x <= spanX1; ++x)
         {
             float px = static_cast<float>(x) + 0.5f;
@@ -3676,8 +5492,10 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch, const RasterConte
             }
 
             const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
-            writtenPixels += WritePixel(pipe, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog) ? 1u : 0u;
+            writtenPixels += WritePixelFor<kFrame, kDepth>(pipe, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog) ? 1u : 0u;
         }
+        };
+        dispatchTargetFormats(pipe.fpsm, pipe.zpsm, serialRow);
     }
     if (raster.stats)
     {
@@ -3768,7 +5586,60 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch, const RasterContext &
 void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    // [legendia] Uploads and local copies write VRAM in order behind queued serial jobs (the transfer state then
+    // lives with the runner until the next drain); a readback needs the data now.
+    {
+        const auto &b = command.bitbltbuf;
+        const uint32_t w = std::max<uint32_t>(command.trxreg.rrw, 1u), h = std::max<uint32_t>(command.trxreg.rrh, 1u);
+        m_transferDestPages.reset();
+        markPages(m_transferDestPages, pageSpan(b.dbp, std::max<uint32_t>(b.dbw, 1u), b.dpsm, command.trxpos.dsax, command.trxpos.dsay,
+                                                command.trxpos.dsax + w - 1u, command.trxpos.dsay + h - 1u));
+    }
+    if (command.direction == 0u || command.direction == 2u)
+    {
+        FlushPendingAsyncUnlocked(FlushReason::Transfer);
+        if (m_inflight.active)
+            WaitInFlightUnlocked();
+        SerialJob job;
+        job.transferKind = 1u;
+        job.transfer = command;
+        m_queuedWritePages |= m_transferDestPages;
+        PushSerialJobUnlocked(std::move(job));
+        return;
+    }
     const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked(FlushReason::Transfer);
+    BeginTransferUnlocked(command);
+}
+
+void GSCpuBackend::BeginTransferUnlocked(const GSTransferCommand &command)
+{
+    {
+        // [legendia] debug: PS2X_GS_TRX_LOG=N logs transfers N..N+PS2X_GS_TRX_COUNT-1 (default 64)
+        static const long s_trxFrom = []()
+        {
+            const char *v = std::getenv("PS2X_GS_TRX_LOG");
+            return v ? std::atol(v) : -1L;
+        }();
+        static const long s_trxCount = []()
+        {
+            const char *v = std::getenv("PS2X_GS_TRX_COUNT");
+            return v ? std::atol(v) : 64L;
+        }();
+        static long s_trxIdx = 0;
+        const long idx = s_trxIdx++;
+        if (s_trxFrom >= 0 && idx >= s_trxFrom && idx < s_trxFrom + s_trxCount)
+        {
+            std::cout << "[gs:trx] #" << idx << " dir=" << command.direction
+                      << " sbp=" << command.bitbltbuf.sbp << " sbw=" << static_cast<uint32_t>(command.bitbltbuf.sbw)
+                      << " spsm=0x" << std::hex << static_cast<uint32_t>(command.bitbltbuf.spsm) << std::dec
+                      << " dbp=" << command.bitbltbuf.dbp << " dbw=" << static_cast<uint32_t>(command.bitbltbuf.dbw)
+                      << " dpsm=0x" << std::hex << static_cast<uint32_t>(command.bitbltbuf.dpsm) << std::dec
+                      << " ssa=(" << command.trxpos.ssax << "," << command.trxpos.ssay << ")"
+                      << " dsa=(" << command.trxpos.dsax << "," << command.trxpos.dsay << ")"
+                      << " dir_xy=" << static_cast<uint32_t>(command.trxpos.dir)
+                      << " rr=" << command.trxreg.rrw << "x" << command.trxreg.rrh << std::endl;
+        }
+    }
     m_transfer = command;
     m_transferState.x = command.trxpos.dsax;
     m_transferState.y = command.trxpos.dsay;
@@ -3787,7 +5658,21 @@ void GSCpuBackend::BeginTransferNow(const GSTransferCommand &command)
 void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked(FlushReason::Transfer);
+    if (!data || sizeBytes == 0u)
+        return;
+    // [legendia] Queued behind serial jobs like the transfer it continues (see BeginTransferNow).
+    FlushPendingAsyncUnlocked(FlushReason::Transfer);
+    if (m_inflight.active)
+        WaitInFlightUnlocked();
+    SerialJob job;
+    job.transferKind = 2u;
+    job.data.assign(data, data + sizeBytes);
+    m_queuedWritePages |= m_transferDestPages;
+    PushSerialJobUnlocked(std::move(job));
+}
+
+void GSCpuBackend::UploadImageUnlocked(const uint8_t *data, uint32_t sizeBytes)
+{
     if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
         return;
     if (m_transfer.trxreg.rrw == 0u || m_transfer.trxreg.rrh == 0u || m_transferState.totalPixels == 0u)
@@ -3798,6 +5683,17 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
     const uint8_t dpsm = m_transfer.bitbltbuf.dpsm;
     const uint32_t rrw = m_transfer.trxreg.rrw;
     const uint32_t dsax = m_transfer.trxpos.dsax;
+    // [legendia] A write to the page the texture cache reads in place snapshots it first (WriteVramUnlocked). Checked
+    // once for the transfer's rectangle instead of per pixel: nothing reads between the writes of one upload.
+    {
+        uint32_t livePage = 0u;
+        const uint32_t rrh = std::max<uint32_t>(m_transfer.trxreg.rrh, 1u);
+        if (m_texturePageCache.LivePage(livePage) &&
+            spanHasPage(pageSpan(dbp, dbw, dpsm, dsax, m_transfer.trxpos.dsay, dsax + rrw - 1u, m_transfer.trxpos.dsay + rrh - 1u),
+                        livePage / GSMem::TexturePageCache::kPageSize))
+            m_texturePageCache.Snapshot(m_vram);
+    }
+    const auto writePixelRaw = m_writeVramFuncs[dpsm & 0x3Fu];
     uint32_t offset = 0u;
     // Track the column/row of copiedPixels incrementally; a divide per uploaded pixel showed up in movie playback.
     uint32_t column = m_transferState.copiedPixels % rrw;
@@ -3853,7 +5749,7 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         {
             uint32_t value = 0u;
             std::memcpy(&value, bytes, bytesPerPixel);
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
+            writePixelRaw(m_vram, dbp, dbw, m_transferState.x, m_transferState.y, value);
             advancePixel(1u);
         };
 
@@ -3869,6 +5765,39 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
             writeDirectPixel(m_uploadCarry.data());
         }
 
+        if (dpsm == GS_PSM_CT32 && m_transferState.direction == 0u)
+        {
+            // [legendia] PSMCT32, the common upload: the same writes as writeDirectPixel/advancePixel, with the address
+            // inlined and the transfer state stored once at the end.
+            const uint32_t total = m_transferState.totalPixels;
+            uint32_t copied = m_transferState.copiedPixels;
+            const uint32_t dsay = m_transfer.trxpos.dsay;
+            while (sizeBytes - offset >= 4u && copied < total)
+            {
+                uint32_t value;
+                std::memcpy(&value, data + offset, 4u);
+                std::memcpy(m_vram + GSMem::TargetOffset<GSMem::C32>(dbp, dbw, dsax + column, dsay + row), &value, 4u);
+                offset += 4u;
+                ++copied;
+                if (++column == rrw)
+                {
+                    column = 0u;
+                    ++row;
+                }
+            }
+            if (copied >= total)
+            {
+                m_transferState.copiedPixels = total;
+                m_transferState.direction = 3u;
+                m_transferState.totalPixels = 0u;
+            }
+            else
+            {
+                m_transferState.copiedPixels = copied;
+                m_transferState.x = dsax + column;
+                m_transferState.y = dsay + row;
+            }
+        }
         while (m_transferState.direction == 0u && sizeBytes - offset >= bytesPerPixel)
         {
             writeDirectPixel(data + offset);
@@ -3889,7 +5818,7 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         {
         case GS_PSM_T8:
         case GS_PSM_T8H:
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, data[offset++]);
+            writePixelRaw(m_vram, dbp, dbw, m_transferState.x, m_transferState.y, data[offset++]);
             advancePixel(1u);
             break;
         case GS_PSM_T4:
@@ -3898,14 +5827,14 @@ void GSCpuBackend::UploadImageNow(const uint8_t *data, uint32_t sizeBytes)
         {
             const uint8_t packed = data[offset++];
             const uint32_t firstPixel = m_transferState.copiedPixels;
-            WriteVramUnlocked(dpsm, dbp, dbw,
+            writePixelRaw(m_vram, dbp, dbw,
                               dsax + column,
                               m_transfer.trxpos.dsay + row,
                               packed & 0x0Fu);
             if (firstPixel + 1u < m_transferState.totalPixels)
             {
                 const bool wraps = column + 1u >= rrw;
-                WriteVramUnlocked(dpsm, dbp, dbw,
+                writePixelRaw(m_vram, dbp, dbw,
                                   dsax + (wraps ? column + 1u - rrw : column + 1u),
                                   m_transfer.trxpos.dsay + (wraps ? row + 1u : row),
                                   (packed >> 4u) & 0x0Fu);
@@ -4197,7 +6126,7 @@ PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
     if (m_async)
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
-        behind = m_queueCompleted < m_queueSubmitted;
+        behind = m_queueCompleted < m_queueSubmitted || m_capturesQueued.load(std::memory_order_acquire) != 0u;
     }
     bool captured = false;
     {

@@ -15,6 +15,7 @@ namespace ps2recomp
     class ControlFlowEmitter
     {
     public:
+        static bool tailTransfersOn(); // [legendia]
         ControlFlowEmitter(CodeGenerator &generator,
                            const Instruction &branchInst,
                            const Instruction &delaySlot,
@@ -66,6 +67,7 @@ namespace ps2recomp
         void emitConditionalBranch();
         void emitFallbackInstruction();
 
+        std::string staticTransfer(uint32_t target) const; // [legendia]
         bool emitDirectFunctionJumpIfAvailable(uint32_t target, StaticBranchKind kind, std::string_view indent);
         void emitExternalJumpDispatch(uint32_t target, StaticBranchKind kind, std::string_view indent);
         void emitExternalRegisterCallDispatch(std::string_view jumpTargetExpression, std::string_view indent);

@@ -19,6 +19,9 @@ namespace ps2recomp
         std::unordered_set<uint32_t> externalEntryPoints;
         std::unordered_set<uint32_t> resumeEntryPoints;
         std::unordered_set<uint32_t> indirectFallbackEntryPoints;
+        // [legendia] A JALR without a resolved target (a call through a pointer): the function keeps the entry
+        // points of the functions nested in it (see Recompiler::discoverAdditionalEntryPoints).
+        bool unresolvedIndirectCall = false;
         std::unordered_map<uint32_t, std::vector<uint32_t>> jumpTableTargets;
     };
 

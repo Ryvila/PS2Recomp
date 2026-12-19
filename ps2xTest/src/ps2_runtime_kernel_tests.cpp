@@ -969,8 +969,13 @@ void register_ps2_runtime_kernel_tests()
             const uint32_t heapLimit = static_cast<uint32_t>(getRegS32(env.ctx, 2));
             t.Equals(heapLimit, 0x00181010u, "EndOfHeap should report the upper limit of the configured heap");
 
+            // [legendia] The game's heap belongs to the game (its newlib malloc on sbrk); the runtime's own allocations
+            // live in its separate region and never inside the configured heap.
             const uint32_t alignedAlloc = env.runtime.guestMalloc(0x20u, 64u);
-            t.IsTrue(alignedAlloc != 0u, "guestMalloc should allocate inside configured heap");
+            t.IsTrue(alignedAlloc >= PS2Runtime::kRuntimeHeapBase && alignedAlloc < PS2Runtime::kRuntimeHeapEnd,
+                     "guestMalloc should allocate in the runtime's own region");
+            t.IsTrue(alignedAlloc + 0x20u <= heapBase || alignedAlloc >= heapLimit,
+                     "guestMalloc must not allocate inside the game's heap");
             t.Equals(alignedAlloc & 0x3Fu, 0u, "guestMalloc should honor 64-byte alignment");
 
             env.runtime.guestFree(alignedAlloc);
@@ -985,7 +990,7 @@ void register_ps2_runtime_kernel_tests()
 
             env.runtime.guestFree(grown);
             const uint32_t reused = env.runtime.guestMalloc(0x80u, 16u);
-            t.Equals(reused, heapBase, "guestFree should make the head block reusable");
+            t.Equals(reused, PS2Runtime::kRuntimeHeapBase, "guestFree should make the head block reusable");
         });
 
         tc.Run("memalign stubs allocate aligned guest memory", [](TestCase &t)

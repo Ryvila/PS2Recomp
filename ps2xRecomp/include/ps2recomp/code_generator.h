@@ -66,11 +66,23 @@ namespace ps2recomp
         std::unordered_map<uint32_t, std::string> m_relocationCallNames;
         std::unordered_map<uint32_t, std::vector<uint32_t>> m_configJumpTableTargetsByAddress;
         std::unordered_map<uint32_t, std::vector<uint32_t>> m_resumeEntryTargetsByOwner;
+        // [legendia] JAL targets called directly (PS2Runtime::callDirect): address -> the recompiled function the
+        // function table registers there (FunctionTableEmitter::computeEntries).
+        std::unordered_map<uint32_t, std::string> m_directCallTargets;
         const std::vector<Section>& m_sections;
         BootstrapInfo m_bootstrapInfo;
         bool m_emitInstructionComments = true;
+        std::unordered_set<uint32_t> m_gameHooks; // [legendia] see RecompilerConfig::gameHooks
+        std::unordered_set<uint32_t> m_functionHooks; // [legendia] see RecompilerConfig::functionHooks
         RecompilerReporter *m_reporter = nullptr;
         std::string m_currentFunctionName;
+        // [legendia] The function being generated reads (CFC2) or writes (CTC2) the VU0 status or MAC register, so its
+        // macro-mode FMAC instructions keep those flags (see VuTranslator::translate).
+        bool m_vu0FlagsLive = true;
+        // [legendia] RecompilerConfig::hostFloatRanges, and whether the function being generated starts inside one:
+        // its VU0 macro-mode arithmetic is then the PS2_V*_H forms (ps2_host_float.h).
+        std::vector<std::pair<uint32_t, uint32_t>> m_hostFloatRanges;
+        bool m_hostFloat = false;
 
         std::string translateInstruction(const Instruction &inst);
         std::string translateInstruction(const Instruction &inst, const MemoryAccessHint &memoryHint);

@@ -464,7 +464,15 @@ namespace ps2recomp
                 }
                 if (!foundTable)
                 {
-                    needsIndirectFallback = true;
+                    // [legendia] An unresolved JALR is a call: its target is another function's entry, reached
+                    // through dispatchGuestBranch like any call, and execution comes back at jalr + 8 (a resume
+                    // entry above). It is not a jump inside this function, so it does not need the indirect
+                    // fallback (every instruction an entry point, which put a label and a cycle update on every
+                    // instruction of every function that calls through a pointer). Only an unresolved JR does.
+                    if (jrInst->function == SPECIAL_JALR)
+                        result.unresolvedIndirectCall = true;
+                    else
+                        needsIndirectFallback = true;
                 }
             }
 

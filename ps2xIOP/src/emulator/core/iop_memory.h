@@ -84,8 +84,9 @@ namespace ps2x::iop::detail
             const uint32_t phys = address & PhysicalMask;
             if (phys < RamSize)
             {
+                if (storeLog) [[unlikely]]
+                    logStore(phys, 1u);
                 m_ram[phys] = value;
-                m_owned[phys] = 1u;
                 return;
             }
             write8Slow(address, value);
@@ -95,9 +96,9 @@ namespace ps2x::iop::detail
             const uint32_t phys = address & PhysicalMask;
             if (phys + 1u < RamSize)
             {
+                if (storeLog) [[unlikely]]
+                    logStore(phys, 2u);
                 std::memcpy(m_ram.data() + phys, &value, sizeof(value));
-                m_owned[phys] = 1u;
-                m_owned[phys + 1u] = 1u;
                 return;
             }
             write16Slow(address, value);
@@ -107,8 +108,9 @@ namespace ps2x::iop::detail
             const uint32_t phys = address & PhysicalMask;
             if ((phys & 3u) == 0u && phys + 3u < RamSize)
             {
+                if (storeLog) [[unlikely]]
+                    logStore(phys, 4u);
                 std::memcpy(m_ram.data() + phys, &value, sizeof(value));
-                std::memset(m_owned.data() + phys, 1, sizeof(value));
                 return;
             }
             write32Slow(address, value);
@@ -117,6 +119,8 @@ namespace ps2x::iop::detail
         [[nodiscard]] bool readRam(uint32_t address, void *destination, size_t size) const;
         [[nodiscard]] bool writeRam(uint32_t address, const void *source, size_t size);
         [[nodiscard]] bool zeroRam(uint32_t address, size_t size);
+        // [legendia] The range lies in IOP RAM. (Was: every byte written or allocated before, an ownership shadow
+        // written at every store; the IOP has no such thing, and it only gated CD reads and SIF DMA sources.)
         [[nodiscard]] bool ownsRamRange(uint32_t address, size_t size) const;
         [[nodiscard]] bool isHardwareAddress(uint32_t address) const;
         [[nodiscard]] std::string readString(uint32_t address, size_t limit = 1024u) const;
@@ -134,6 +138,8 @@ namespace ps2x::iop::detail
         void setInterruptControl(uint32_t value) noexcept { m_interruptControl = value & 1u; }
 
         [[nodiscard]] std::optional<DmaStart> takeDmaStart() noexcept;
+        // [legendia] A queued DMA channel finished: its CHCR busy bit (STR) clears now, as on hardware.
+        void finishDma(int irq) noexcept;
         [[nodiscard]] bool hasDmaStart() const noexcept { return !m_dmaStarts.empty(); }
         // Mixes SPU2 output in emulated time and queues the IRQs and AutoDMA completions it caused.
         void mixSpu2(uint32_t frames, std::vector<int16_t> &out);
@@ -145,7 +151,25 @@ namespace ps2x::iop::detail
 
         [[nodiscard]] static uint32_t physicalAddress(uint32_t address) noexcept;
 
+        // [legendia] Debug (IOP native-code lockstep): when set, every RAM store through the inlined fast paths
+        // appends {physical address, size, previous bytes} here before writing.
+        struct StoreLogEntry
+        {
+            uint32_t phys;
+            uint32_t size;
+            uint32_t old;
+        };
+        std::vector<StoreLogEntry> *storeLog = nullptr;
+        [[nodiscard]] uint8_t *ramData() noexcept { return m_ram.data(); }
+
     private:
+        void logStore(uint32_t phys, uint32_t size)
+        {
+            uint32_t old = 0u;
+            std::memcpy(&old, m_ram.data() + phys, size);
+            storeLog->push_back({phys, size, old});
+        }
+
         [[nodiscard]] uint8_t read8Slow(uint32_t address) const;
         [[nodiscard]] uint16_t read16Slow(uint32_t address) const;
         [[nodiscard]] uint32_t read32Slow(uint32_t address) const;
@@ -154,13 +178,11 @@ namespace ps2x::iop::detail
         void write32Slow(uint32_t address, uint32_t value);
         [[nodiscard]] uint32_t readHardware32(uint32_t address) const;
         void writeHardware32(uint32_t address, uint32_t value);
-        void markOwned(uint32_t address, size_t size);
         void writeSio2(uint32_t address, uint32_t value);
         void runSio2Dma(uint32_t chcrAddress, uint32_t chcr);
         void queueInterrupt(int irq, uint64_t delayCycles);
 
         std::vector<uint8_t> m_ram;
-        std::vector<uint8_t> m_owned;
         std::vector<uint8_t> m_scratch;
         std::unordered_map<uint32_t, uint32_t> m_hardware;
         std::vector<Allocation> m_allocations; // sorted by address

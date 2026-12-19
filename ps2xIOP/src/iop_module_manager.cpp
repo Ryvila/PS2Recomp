@@ -60,6 +60,7 @@ namespace ps2x::iop::detail
         m_records.clear();
         m_hleIdsByKey.clear();
         m_loadedKeyReferences.clear();
+        ++m_loadedGeneration;
         m_nextHleId = 0x40000000;
     }
 
@@ -165,6 +166,7 @@ namespace ps2x::iop::detail
     void IopModuleManager::addLoadedKey(std::string_view key)
     {
         ++m_loadedKeyReferences[std::string(key)];
+        ++m_loadedGeneration;
     }
 
     void IopModuleManager::removeLoadedKey(std::string_view key)
@@ -176,5 +178,6 @@ namespace ps2x::iop::detail
             --found->second;
         else
             m_loadedKeyReferences.erase(found);
+        ++m_loadedGeneration;
     }
 }

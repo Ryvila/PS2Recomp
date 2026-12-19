@@ -1,0 +1,33 @@
+#version 450
+// [legendia] PC renderer (gs/pc/, linear images): one smaller level of an image pc_texrgba.comp made, half the size of the
+// level before; or (mode 1) a level's clear texels with the colour of the level below. As the texture pack's levels
+// (texpack/mip_chain.cpp halve, fillClear): the colours weigh by their alpha.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D uIn;
+layout(set = 0, binding = 1, rgba8) uniform image2D uOut;
+layout(push_constant) uniform Push { uint mode; } p;
+
+void main()
+{
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(id, imageSize(uOut))))
+        return;
+    ivec2 last = imageSize(uIn) - 1;
+    if (p.mode == 1u)
+    {
+        vec4 t = imageLoad(uOut, id);
+        if (t.a == 0.0)
+            imageStore(uOut, id, vec4(imageLoad(uIn, min(id >> 1, last)).rgb, 0.0));
+        return;
+    }
+    vec4 sum = vec4(0.0);
+    float w = 0.0;
+    for (int i = 0; i < 4; ++i)
+    {
+        vec4 t = round(imageLoad(uIn, min(id * 2 + ivec2(i & 1, i >> 1), last)) * 255.0);
+        sum += vec4(t.rgb * (t.a + 1.0), t.a);
+        w += t.a + 1.0;
+    }
+    imageStore(uOut, id, vec4(sum.rgb / w, sum.a * 0.25) / 255.0);
+}

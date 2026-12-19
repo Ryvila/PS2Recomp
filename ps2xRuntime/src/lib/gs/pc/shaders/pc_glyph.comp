@@ -1,0 +1,23 @@
+#version 450
+// [legendia] PC renderer (gs/pc/text/text_atlas.cpp): the part of a texture pack's picture of a letter that the letter's
+// cell holds, copied into the atlas of the pack's letters. A picture at another scale than the atlas is sampled.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uIn;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D uOut;
+
+layout(push_constant, std430) uniform Push
+{
+    ivec2 at;    // the cell's first pixel in the atlas
+    ivec2 size;  // the cell's size in pixels
+    vec2 step;   // the picture's pixels per pixel of the atlas
+} p;
+
+void main()
+{
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(id, p.size)))
+        return;
+    vec4 c = p.step == vec2(1.0) ? texelFetch(uIn, id, 0) : textureLod(uIn, (vec2(id) + 0.5) * p.step / vec2(textureSize(uIn, 0)), 0.0);
+    imageStore(uOut, p.at + id, c);
+}

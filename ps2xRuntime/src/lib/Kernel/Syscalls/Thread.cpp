@@ -114,6 +114,8 @@ namespace ps2_syscalls
             const int result = ee.changePriority(id, priority, interruptSafe, oldPriority);
             // The EE kernel returns the previous priority; middleware (CRI ADX) restores it after locking.
             setReturnS32(ctx, result == KE_OK ? oldPriority : result);
+            if (!interruptSafe)
+                chargeBiosScheduler(runtime);
             ee.transferIfRequested(interruptSafe);
         }
 
@@ -125,6 +127,8 @@ namespace ps2_syscalls
             EeScheduler &ee = scheduler(rdram, ctx, runtime);
             const int result = ee.rotateReadyQueue(static_cast<int>(getRegU32(ctx, 4)), interruptSafe);
             setReturnS32(ctx, result);
+            if (!interruptSafe)
+                chargeBiosScheduler(runtime);
             ee.transferIfRequested(interruptSafe);
         }
 
@@ -136,6 +140,8 @@ namespace ps2_syscalls
             EeScheduler &ee = scheduler(rdram, ctx, runtime);
             const int result = ee.wakeupThread(static_cast<int>(getRegU32(ctx, 4)), interruptSafe);
             setReturnS32(ctx, result);
+            if (!interruptSafe)
+                chargeBiosScheduler(runtime);
             ee.transferIfRequested(interruptSafe);
         }
 
@@ -151,8 +157,13 @@ namespace ps2_syscalls
         }
     }
 
-    void FlushCache(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    void FlushCache(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 737u);
+        // [legendia] Flushing the caches takes the EE 5650 cycles (PCSX2 adds them for FlushCache's SYSCALL,
+        // measured on hardware with github.com/F0bes/flushcache-cycles).
+        if (runtime)
+            runtime->eeEndBlock(5650u * 8u);
         setReturnS32(ctx, KE_OK);
     }
 
@@ -188,6 +199,7 @@ namespace ps2_syscalls
 
     void CreateThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 231u);
         const uint32_t address = getRegU32(ctx, 4);
         if (address == 0u)
         {
@@ -231,11 +243,17 @@ namespace ps2_syscalls
             param->initial_priority,
             param->option,
         };
-        setReturnS32(ctx, scheduler(rdram, ctx, runtime).createThread(decoded));
+        const int createdId = scheduler(rdram, ctx, runtime).createThread(decoded);
+        // [legendia] debug trace
+        std::cerr << "[CreateThread] id=" << createdId << std::hex << " func=0x" << param->func << " stack=0x" << param->stack
+                  << " size=0x" << param->stack_size << " prio=" << std::dec << param->initial_priority
+                  << " ra=0x" << std::hex << getRegU32(ctx, 31) << std::dec << std::endl;
+        setReturnS32(ctx, createdId);
     }
 
     void DeleteThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 505u);
         EeScheduler &ee = scheduler(rdram, ctx, runtime);
         const int id = static_cast<int>(getRegU32(ctx, 4));
         uint32_t ownedStack = 0;
@@ -253,10 +271,14 @@ namespace ps2_syscalls
 
     void StartThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 518u);
         EeScheduler &ee = scheduler(rdram, ctx, runtime);
         const int id = static_cast<int>(getRegU32(ctx, 4));
         const uint32_t arg = getRegU32(ctx, 5);
         GuestThread *target = ee.thread(id);
+        // [legendia] debug trace
+        std::cerr << "[StartThread] id=" << id << " arg=0x" << std::hex << arg << " found=" << (target != nullptr)
+                  << " status=" << (target ? static_cast<int>(target->status) : -1) << " ra=0x" << getRegU32(ctx, 31) << std::dec << std::endl;
         if (!target)
         {
             setReturnS32(ctx, KE_UNKNOWN_THID);
@@ -284,23 +306,27 @@ namespace ps2_syscalls
         }
         const int result = ee.startThread(id, arg, *ctx, false);
         setReturnS32(ctx, result);
+        chargeBiosScheduler(runtime);
         ee.transferIfRequested(false);
     }
 
     void ExitThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 505u);
         EeScheduler &ee = scheduler(rdram, ctx, runtime);
         exitThreadWithHandlers(ee.currentThreadId(), ctx, runtime, false);
     }
 
     void ExitDeleteThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 505u);
         EeScheduler &ee = scheduler(rdram, ctx, runtime);
         exitThreadWithHandlers(ee.currentThreadId(), ctx, runtime, true);
     }
 
     void TerminateThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 533u);
         EeScheduler &ee = scheduler(rdram, ctx, runtime);
         uint32_t ownedStack = 0;
         const int result = ee.terminateThread(static_cast<int>(getRegU32(ctx, 4)), ownedStack, false);
@@ -313,6 +339,7 @@ namespace ps2_syscalls
 
     void SuspendThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 108u);
         EeScheduler &ee = scheduler(rdram, ctx, runtime);
         int id = static_cast<int>(getRegU32(ctx, 4));
         if (id == 0)
@@ -327,20 +354,31 @@ namespace ps2_syscalls
 
     void ResumeThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 479u);
         EeScheduler &ee = scheduler(rdram, ctx, runtime);
         const int id = static_cast<int>(getRegU32(ctx, 4));
         // CRI Sofdec only wakes its decoder after ResumeThread(t) == t, as on the real kernel.
         const int result = ee.resumeThread(id, false);
         setReturnS32(ctx, result == KE_OK ? id : result);
+        chargeBiosScheduler(runtime);
         ee.transferIfRequested(false);
     }
 
     void GetThreadId(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 71u);
         setReturnS32(ctx, scheduler(rdram, ctx, runtime).currentThreadId());
     }
 
+    static void referThreadStatusBody(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+
     void ReferThreadStatus(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        chargeBiosSyscall(runtime, 145u);
+        referThreadStatusBody(rdram, ctx, runtime);
+    }
+
+    static void referThreadStatusBody(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         EeScheduler &ee = scheduler(rdram, ctx, runtime);
         int id = static_cast<int>(getRegU32(ctx, 4));
@@ -362,6 +400,13 @@ namespace ps2_syscalls
         }
         *status = {};
         status->status = rawThreadStatus(thread->status);
+        {
+            static int s_log = 0; // [legendia] debug trace
+            if (s_log++ < 32)
+                std::cerr << "[ReferThreadStatus] id=" << id << " status=0x" << std::hex << status->status
+                          << " curPrio=" << std::dec << thread->currentPriority << " buf=0x" << std::hex << getRegU32(ctx, 5)
+                          << " ra=0x" << getRegU32(ctx, 31) << std::dec << std::endl;
+        }
         status->func = thread->entry;
         status->stack = thread->stack;
         status->stack_size = static_cast<int>(thread->stackSize);
@@ -378,23 +423,31 @@ namespace ps2_syscalls
 
     void iReferThreadStatus(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        ReferThreadStatus(rdram, ctx, runtime);
+        chargeBiosSyscall(runtime, 121u);
+        referThreadStatusBody(rdram, ctx, runtime);
     }
 
     void SleepThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 390u);
         EeScheduler &ee = scheduler(rdram, ctx, runtime);
         ee.sleepCurrent();
+        chargeBiosScheduler(runtime); // returned without blocking (a pending wakeup)
         setReturnS32(ctx, KE_OK);
     }
 
     void WakeupThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 500u);
         wakeupThreadImpl(rdram, ctx, runtime, false);
     }
 
     void iWakeupThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 102u);
+        static int s_log = 0; // [legendia] debug trace
+        if (s_log++ < 32)
+            std::cerr << "[iWakeupThread] id=" << getRegU32(ctx, 4) << std::endl;
         wakeupThreadImpl(rdram, ctx, runtime, true);
     }
 
@@ -416,6 +469,7 @@ namespace ps2_syscalls
 
     void ChangeThreadPriority(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 579u);
         changePriorityImpl(rdram, ctx, runtime, false);
     }
 
@@ -426,6 +480,7 @@ namespace ps2_syscalls
 
     void RotateThreadReadyQueue(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 505u);
         rotateReadyQueueImpl(rdram, ctx, runtime, false);
     }
 

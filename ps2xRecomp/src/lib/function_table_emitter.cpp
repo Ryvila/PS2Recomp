@@ -22,7 +22,50 @@ namespace ps2recomp
     std::string FunctionTableEmitter::emit(const std::vector<Function> &functions, const std::map<uint32_t, std::string> &stubs)
     {
         (void)stubs;
+        const std::vector<std::pair<uint32_t, std::string>> entries = computeEntries(functions, nullptr);
 
+        uint32_t tableBase = 0u;
+        uint32_t tableEnd = 0u;
+        uint32_t slotCount = 0u;
+        if (!entries.empty())
+        {
+            tableBase = entries.front().first & ~3u;
+            tableEnd = (entries.back().first + 4u + 3u) & ~3u;
+            slotCount = (tableEnd - tableBase) >> 2;
+        }
+
+        std::stringstream ss;
+        ss << "#include \"ps2_runtime.h\"\n";
+        ss << "#include <ps2_recompiled_functions.h>\n";
+        ss << "#include \"ps2_stubs.h\"\n";
+        ss << "#include <ps2_recompiled_stubs.h>\n";
+        ss << "#include \"ps2_syscalls.h\"\n\n";
+
+        ss << "extern const uint32_t g_ps2RecompiledFunctionTableBase = 0x" << std::hex << tableBase << "u;\n";
+        ss << "extern const uint32_t g_ps2RecompiledFunctionTableEnd = 0x" << std::hex << tableEnd << "u;\n";
+        ss << "extern const uint32_t g_ps2RecompiledFunctionTableSlotCount = " << std::dec << slotCount << "u;\n";
+        ss << "PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[" << std::dec << (slotCount == 0u ? 1u : slotCount) << "u] = {};\n\n";
+
+        ss << "namespace {\n";
+        ss << "struct GeneratedFunctionTableInitializer {\n";
+        ss << "    GeneratedFunctionTableInitializer() {\n";
+        for (const auto &[address, name] : entries)
+        {
+            const uint32_t slot = (address - tableBase) >> 2;
+            ss << "        g_ps2RecompiledFunctionTable[" << std::dec << slot << "] = " << name
+               << "; // 0x" << std::hex << address << std::dec << "\n";
+        }
+        ss << "    }\n";
+        ss << "};\n";
+        ss << "static const GeneratedFunctionTableInitializer g_generatedFunctionTableInitializer;\n";
+        ss << "}\n";
+
+        return ss.str();
+    }
+
+    std::vector<std::pair<uint32_t, std::string>> FunctionTableEmitter::computeEntries(
+        const std::vector<Function> &functions, std::unordered_set<std::string> *recompiledNames)
+    {
         CodeGenerator &cg = m_codeGenerator;
         std::vector<std::pair<uint32_t, std::string>> entries;
         std::unordered_set<uint32_t> registeredAddresses;
@@ -83,6 +126,8 @@ namespace ps2recomp
             else
             {
                 normalFunctions.emplace_back(function.start, generatedName);
+                if (recompiledNames && !generatedName.empty())
+                    recompiledNames->insert(generatedName);
             }
         }
 
@@ -100,11 +145,11 @@ namespace ps2recomp
             addEntry(cg.m_bootstrapInfo.entry, entryTarget);
         }
 
-        for (const auto &[address, name] : normalFunctions)
-        {
-            addEntry(address, name);
-        }
-
+        // [legendia] An address the owning function can resume at (its entry switch jumps to the label) goes to the
+        // owner, ahead of the fragment that starts there: the dispatcher otherwise ran a loop that once left its
+        // function (to let events run) fragment by fragment, each ending in another trip through the dispatcher
+        // (the game's LZSS decoder during area loads: ~12 million dispatches per second). The owner runs the same
+        // instructions from that address, and its branches stay native gotos.
         for (const auto &[ownerStart, targets] : cg.m_resumeEntryTargetsByOwner)
         {
             const std::string ownerName = cg.getFunctionName(ownerStart);
@@ -117,6 +162,11 @@ namespace ps2recomp
             {
                 addEntry(target, ownerName);
             }
+        }
+
+        for (const auto &[address, name] : normalFunctions)
+        {
+            addEntry(address, name);
         }
 
         for (const auto &[address, name] : stubFunctions)
@@ -134,43 +184,7 @@ namespace ps2recomp
 
         std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b)
                   { return a.first < b.first; });
-
-        uint32_t tableBase = 0u;
-        uint32_t tableEnd = 0u;
-        uint32_t slotCount = 0u;
-        if (!entries.empty())
-        {
-            tableBase = entries.front().first & ~3u;
-            tableEnd = (entries.back().first + 4u + 3u) & ~3u;
-            slotCount = (tableEnd - tableBase) >> 2;
-        }
-
-        std::stringstream ss;
-        ss << "#include \"ps2_runtime.h\"\n";
-        ss << "#include <ps2_recompiled_functions.h>\n";
-        ss << "#include \"ps2_stubs.h\"\n";
-        ss << "#include <ps2_recompiled_stubs.h>\n";
-        ss << "#include \"ps2_syscalls.h\"\n\n";
-
-        ss << "extern const uint32_t g_ps2RecompiledFunctionTableBase = 0x" << std::hex << tableBase << "u;\n";
-        ss << "extern const uint32_t g_ps2RecompiledFunctionTableEnd = 0x" << std::hex << tableEnd << "u;\n";
-        ss << "extern const uint32_t g_ps2RecompiledFunctionTableSlotCount = " << std::dec << slotCount << "u;\n";
-        ss << "PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[" << std::dec << (slotCount == 0u ? 1u : slotCount) << "u] = {};\n\n";
-
-        ss << "namespace {\n";
-        ss << "struct GeneratedFunctionTableInitializer {\n";
-        ss << "    GeneratedFunctionTableInitializer() {\n";
-        for (const auto &[address, name] : entries)
-        {
-            const uint32_t slot = (address - tableBase) >> 2;
-            ss << "        g_ps2RecompiledFunctionTable[" << std::dec << slot << "] = " << name
-               << "; // 0x" << std::hex << address << std::dec << "\n";
-        }
-        ss << "    }\n";
-        ss << "};\n";
-        ss << "static const GeneratedFunctionTableInitializer g_generatedFunctionTableInitializer;\n";
-        ss << "}\n";
-
-        return ss.str();
+        return entries;
     }
+
 }

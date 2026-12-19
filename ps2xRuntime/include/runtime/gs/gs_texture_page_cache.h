@@ -25,7 +25,8 @@ namespace GSMem
         // The cached page shows VRAM as it was when the page was loaded. Copying it on every miss
         // dominated textured drawing, so a page is read in place until a writer is about to change it
         // (see LivePage/Snapshot); copyOnMiss restores the eager copy where reads and writes interleave.
-        const uint8_t* Resolve(const uint8_t* vram, uint32_t byteAddress) noexcept
+        // [legendia] Always inlined: every texel read goes through it.
+        __attribute__((always_inline)) const uint8_t* Resolve(const uint8_t* vram, uint32_t byteAddress) noexcept
         {
             const uint32_t pageBase = byteAddress & ~(kPageSize - 1u);
             if (m_tracking)
@@ -61,6 +62,12 @@ namespace GSMem
                 return false;
             pageBase = m_pageBase;
             return true;
+        }
+
+        // [legendia] What reads of the cached page return now (its copy, or VRAM in place).
+        const uint8_t* PageBytes(const uint8_t* vram) const noexcept
+        {
+            return m_hasCopy ? m_bytes.data() : vram + m_pageBase;
         }
 
         bool MatchesVram(const uint8_t* vram) const noexcept

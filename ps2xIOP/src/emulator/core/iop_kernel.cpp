@@ -2,8 +2,12 @@
 
 #include "iop_memory.h"
 #include "../iop_emulator_const.h"
+#include "../services/iop_rpc.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 
 namespace ps2x::iop::detail
 {
@@ -25,7 +29,9 @@ namespace ps2x::iop::detail
 
     void IopKernel::reset()
     {
+        m_schedValid = false; // [legendia] thread states may change (beginNextReady)
         m_threads.clear();
+        rebuildThreadList();
         m_semaphores.clear();
         m_eventFlags.clear();
         m_nextThreadId = 1;
@@ -33,10 +39,12 @@ namespace ps2x::iop::detail
         m_nextEventFlagId = 1;
         m_currentThread = nullptr;
         m_maybeDeadThreads = false;
+        m_alarms.clear();
     }
 
     bool IopKernel::dispatchThreadImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle)
     {
+        m_schedValid = false; // [legendia] thread states may change (beginNextReady)
         const auto setV0 = [&](int32_t value)
         {
             cpu.gpr[2] = static_cast<uint32_t>(value);
@@ -63,6 +71,7 @@ namespace ps2x::iop::detail
             }
             const int id = thread.id;
             m_threads.emplace(id, std::move(thread));
+            rebuildThreadList();
             setV0(id);
             return true;
         }
@@ -78,6 +87,7 @@ namespace ps2x::iop::detail
             if (it->second.stackBase != 0u)
                 (void)m_memory.freeAllocation(it->second.stackBase);
             m_threads.erase(it);
+            rebuildThreadList();
             setV0(0);
             return true;
         }
@@ -92,6 +102,13 @@ namespace ps2x::iop::detail
                 return true;
             }
             IopThread &thread = it->second;
+            // [legendia] Only a dormant thread starts (KE_NOT_DORMANT otherwise). KORG's sequencer thread starts its
+            // voice-upload thread on every request; restarting it mid-upload lost the SPU2 transfer semaphore it held.
+            if (thread.state != IopThreadState::Dormant)
+            {
+                setV0(-414);
+                return true;
+            }
             thread.cpu = {};
             thread.cpu.pc = thread.entry;
             thread.cpu.gpr[4] = cpu.gpr[5];
@@ -269,12 +286,48 @@ namespace ps2x::iop::detail
             m_memory.write32(cpu.gpr[4] + 4u, static_cast<uint32_t>(currentCycle >> 32u));
             setV0(0);
             return true;
-        case 35:
-        case 36:
-        case 37:
-        case 38:
+        case 35: // SetAlarm(const iop_sys_clock_t *clock, unsigned int (*handler)(void *), void *arg)
+        case 36: // iSetAlarm
+        {
+            // [legendia] Alarms were stubs, so drivers ticked by them (KORG's korgivag sequencer, which
+            // plays every sound effect) never ran. The handler runs in interrupt context once the clock
+            // has elapsed; a non-zero return value re-arms it with that many cycles.
+            const uint32_t handler = cpu.gpr[5];
+            const uint32_t argument = cpu.gpr[6];
+            for (const Alarm &alarm : m_alarms)
+            {
+                if (alarm.handler == handler && alarm.argument == argument)
+                {
+                    setV0(static_cast<uint32_t>(-104)); // KE_FOUND_HANDLER
+                    return true;
+                }
+            }
+            const uint64_t clock = static_cast<uint64_t>(m_memory.read32(cpu.gpr[4])) |
+                                   (static_cast<uint64_t>(m_memory.read32(cpu.gpr[4] + 4u)) << 32u);
+            m_alarms.push_back({handler, argument, cpu.gpr[28], currentCycle + std::max<uint64_t>(clock, 100u)});
+            static const bool s_alarmLog = std::getenv("PS2X_IOP_ALARM_LOG") != nullptr; // [legendia] debug
+            if (s_alarmLog)
+                std::fprintf(stderr, "[iop-alarm] set handler=%06x arg=%06x clock=%llu ra=%06x%c", handler, argument,
+                             static_cast<unsigned long long>(clock), cpu.gpr[31], 10);
             setV0(0);
             return true;
+        }
+        case 37: // CancelAlarm(handler, arg)
+        case 38: // iCancelAlarm
+        {
+            const uint32_t handler = cpu.gpr[4];
+            const uint32_t argument = cpu.gpr[5];
+            const auto it = std::find_if(m_alarms.begin(), m_alarms.end(), [&](const Alarm &alarm)
+                                         { return alarm.handler == handler && alarm.argument == argument; });
+            if (it == m_alarms.end())
+            {
+                setV0(static_cast<uint32_t>(-105)); // KE_NOTFOUND_HANDLER
+                return true;
+            }
+            m_alarms.erase(it);
+            setV0(0);
+            return true;
+        }
         case 39: // USec2SysClock
         {
             const uint64_t cycles = (static_cast<uint64_t>(cpu.gpr[4]) * kIopClockHz) / 1'000'000ull;
@@ -354,6 +407,7 @@ namespace ps2x::iop::detail
 
     bool IopKernel::dispatchSemaphoreImport(uint16_t ordinal, IopCpuState &cpu)
     {
+        m_schedValid = false; // [legendia] thread states may change (beginNextReady)
         const auto setV0 = [&](int32_t value)
         {
             cpu.gpr[2] = static_cast<uint32_t>(value);
@@ -456,8 +510,9 @@ namespace ps2x::iop::detail
     void IopKernel::wakeOneSemaphore(int id)
     {
         IopThread *best = nullptr;
-        for (auto &[threadId, thread] : m_threads)
+        for (IopThread *threadPtr : m_threadList)
         {
+            IopThread &thread = *threadPtr;
             if (thread.state != IopThreadState::Semaphore || thread.waitId != id)
                 continue;
             if (best == nullptr || thread.priority < best->priority)
@@ -550,6 +605,7 @@ namespace ps2x::iop::detail
 
     bool IopKernel::setInternalEventFlag(int id, uint32_t bits)
     {
+        m_schedValid = false; // [legendia] thread states may change (beginNextReady)
         const auto event = m_eventFlags.find(id);
         if (event == m_eventFlags.end())
             return false;
@@ -560,6 +616,7 @@ namespace ps2x::iop::detail
 
     bool IopKernel::dispatchEventImport(uint16_t ordinal, IopCpuState &cpu)
     {
+        m_schedValid = false; // [legendia] thread states may change (beginNextReady)
         const auto setV0 = [&](int32_t value)
         {
             cpu.gpr[2] = static_cast<uint32_t>(value);
@@ -686,16 +743,72 @@ namespace ps2x::iop::detail
         }
     }
 
+    int IopKernel::currentThreadId() const noexcept
+    {
+        if (m_currentThread == nullptr)
+            return 0;
+        for (const auto &[id, thread] : m_threads)
+            if (&thread == m_currentThread)
+                return id;
+        return 0;
+    }
+
+    void IopKernel::wakeThread(int id)
+    {
+        m_schedValid = false; // [legendia] thread states may change (beginNextReady)
+        const auto it = m_threads.find(id);
+        if (it != m_threads.end() && it->second.state == IopThreadState::Sleep)
+            it->second.state = IopThreadState::Ready;
+    }
+
     void IopKernel::sleepCurrent(IopCpuState &cpu)
     {
+        m_schedValid = false; // [legendia] thread states may change (beginNextReady)
         if (m_currentThread == nullptr)
             return;
         m_currentThread->state = IopThreadState::Sleep;
         cpu.yielded = true;
     }
 
+    int IopKernel::startServiceThread(uint32_t entry, uint32_t gp, uint32_t priority, uint32_t stackSize, uint32_t a0, uint32_t a1,
+                                      uint32_t returnSentinel, std::function<void(uint32_t)> onExit)
+    {
+        m_schedValid = false; // [legendia] thread states may change (beginNextReady)
+        IopThread thread;
+        thread.id = static_cast<int>(m_nextThreadId++);
+        thread.entry = entry;
+        thread.stackSize = std::max<uint32_t>(stackSize, 0x100u);
+        thread.priority = std::clamp<uint32_t>(priority, 1u, 126u);
+        thread.initialPriority = thread.priority;
+        thread.stackBase = m_memory.allocate(thread.stackSize + kStackGuardBytes, 16u);
+        if (thread.stackBase == 0u)
+            return -400;
+        thread.cpu = {};
+        thread.cpu.pc = entry;
+        thread.cpu.gpr[4] = a0;
+        thread.cpu.gpr[5] = a1;
+        thread.cpu.gpr[28] = gp;
+        thread.cpu.gpr[29] = alignUp(thread.stackBase + thread.stackSize, 16u) - 16u;
+        thread.cpu.gpr[31] = returnSentinel;
+        thread.state = IopThreadState::Ready;
+        thread.onExit = std::move(onExit);
+        const int id = thread.id;
+        m_threads.emplace(id, std::move(thread));
+        rebuildThreadList();
+        return id;
+    }
+
+    void IopKernel::endDelay(int id, uint64_t cycle)
+    {
+        m_schedValid = false; // [legendia] thread states may change (beginNextReady)
+        const auto it = m_threads.find(id);
+        if (it != m_threads.end() && it->second.state == IopThreadState::Delay)
+            it->second.wakeCycle = std::min(it->second.wakeCycle, cycle);
+    }
+
     void IopKernel::delayCurrentUntil(uint64_t wakeCycle, IopCpuState &cpu)
     {
+        m_schedValid = false; // [legendia] thread states may change (beginNextReady)
         if (m_currentThread == nullptr)
             return;
         m_currentThread->wakeCycle = wakeCycle;
@@ -705,12 +818,21 @@ namespace ps2x::iop::detail
 
     IopThread *IopKernel::beginNextReady(uint64_t currentCycle)
     {
+        // [legendia] An idle IOP asks this on every lockstep batch. While no thread changed since a scan found none
+        // ready (every kernel call that can change one clears m_schedValid), the answer stays "none" until the earliest
+        // delayed thread's wake cycle: no walk over the thread map.
+        if (m_schedValid && currentCycle < m_schedMinWake)
+            return nullptr;
         IopThread *next = nullptr;
         bool resumeCriticalSection = false;
-        for (auto &[id, thread] : m_threads)
+        uint64_t minWake = UINT64_MAX;
+        for (IopThread *threadPtr : m_threadList)
         {
+            IopThread &thread = *threadPtr;
             if (thread.state == IopThreadState::Delay && thread.wakeCycle <= currentCycle)
                 thread.state = IopThreadState::Ready;
+            if (thread.state == IopThreadState::Delay)
+                minWake = std::min(minWake, thread.wakeCycle);
             if (thread.state != IopThreadState::Ready || resumeCriticalSection)
                 continue;
             if (thread.sliceEndedWithInterruptsOff)
@@ -727,7 +849,12 @@ namespace ps2x::iop::detail
                 next = &thread;
         }
         if (next == nullptr)
+        {
+            m_schedValid = true;
+            m_schedMinWake = minWake;
             return nullptr;
+        }
+        m_schedValid = false;
 
         m_currentThread = next;
         next->state = IopThreadState::Running;
@@ -738,9 +865,12 @@ namespace ps2x::iop::detail
 
     uint64_t IopKernel::nextWakeCycle(uint64_t fallback) const
     {
+        if (m_schedValid)
+            return std::min(fallback, m_schedMinWake);
         uint64_t nextWake = fallback;
-        for (const auto &[id, thread] : m_threads)
+        for (const IopThread *threadPtr : m_threadList)
         {
+            const IopThread &thread = *threadPtr;
             if (thread.state == IopThreadState::Delay)
                 nextWake = std::min(nextWake, thread.wakeCycle);
         }
@@ -749,10 +879,24 @@ namespace ps2x::iop::detail
 
     void IopKernel::endTimeslice(IopThread &thread, uint32_t returnSentinel)
     {
+        m_schedValid = false; // [legendia] thread states may change (beginNextReady)
         thread.sliceEnded = false;
         thread.sliceEndedWithInterruptsOff = false;
         if (thread.cpu.pc == returnSentinel || thread.cpu.stopped)
+        {
             thread.state = IopThreadState::Dormant;
+            if (thread.onExit)
+            {
+                // A ROM service's thread is done: it goes away and its owner gets the result.
+                std::function<void(uint32_t)> onExit = std::move(thread.onExit);
+                thread.onExit = nullptr;
+                thread.state = IopThreadState::Dead;
+                m_maybeDeadThreads = true;
+                const uint32_t result = thread.cpu.gpr[2];
+                m_currentThread = nullptr;
+                onExit(result);
+            }
+        }
         else if (thread.state == IopThreadState::Running)
         {
             thread.state = IopThreadState::Ready;
@@ -762,10 +906,111 @@ namespace ps2x::iop::detail
         }
         m_currentThread = nullptr;
         cleanupDeadThreads();
+
+        // [legendia] debug: PS2X_IOP_THREADS=<seconds> dumps every IOP thread's state periodically.
+        static const char *s_dump = std::getenv("PS2X_IOP_THREADS");
+        if (s_dump)
+        {
+            static auto s_last = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();
+            if (now - s_last >= std::chrono::seconds(std::max(1, std::atoi(s_dump))))
+            {
+                s_last = now;
+                static const char *kStates[] = {"dormant", "ready", "running", "sleep", "delay", "sema", "evflag", "suspend", "dead"};
+                for (const auto &[id, t] : m_threads)
+                {
+                    std::fprintf(stderr, "[iop-thread] id=%d entry=%06x pri=%u state=%s pc=%06x ra=%06x wait=%d bits=%x wake=%d\n", id, t.entry,
+                                 t.priority, kStates[static_cast<int>(t.state)], t.cpu.pc, t.cpu.gpr[31], t.waitId, t.waitBits, t.wakeupCount);
+                }
+                for (const auto &[id, sem] : m_semaphores)
+                    std::fprintf(stderr, "[iop-sema] id=%d cur=%d max=%d\n", id, sem.current, sem.maximum);
+                for (const auto &[id, ev] : m_eventFlags)
+                    std::fprintf(stderr, "[iop-evf] id=%d bits=%x\n", id, ev.bits);
+            }
+        }
+    }
+
+    void IopKernel::serviceAlarms(uint64_t currentCycle, IopGuestExecutor &executor)
+    {
+        if (m_servicingAlarms || m_alarms.empty())
+            return;
+        m_servicingAlarms = true;
+        struct Guard
+        {
+            bool &flag;
+            ~Guard() { flag = false; }
+        } guard{m_servicingAlarms};
+
+        // Run every alarm that is due now, once; a handler that re-arms with a short interval runs again
+        // on a later service call, never in a loop here.
+        std::vector<Alarm> due;
+        for (auto it = m_alarms.begin(); it != m_alarms.end();)
+        {
+            if (it->dueCycle <= currentCycle)
+            {
+                due.push_back(*it);
+                it = m_alarms.erase(it);
+            }
+            else
+                ++it;
+        }
+        if (!due.empty())
+            m_schedValid = false; // [legendia] a handler may wake a thread
+        for (const Alarm &alarm : due)
+        {
+            const uint32_t next = executor.executeGuestFunctionWithBudget(alarm.handler, alarm.argument, 0u, 0u, 0u, alarm.gp, 100000u);
+            static int s_fired = 0;
+            static const bool s_alarmLog = std::getenv("PS2X_IOP_ALARM_LOG") != nullptr; // [legendia] debug
+            if (s_alarmLog && s_fired++ < 40)
+                std::fprintf(stderr, "[iop-alarm] fired handler=%06x next=%u%c", alarm.handler, next, 10);
+            // The handler may have re-registered itself with SetAlarm; then that registration stands.
+            const bool present = std::any_of(m_alarms.begin(), m_alarms.end(), [&](const Alarm &other)
+                                             { return other.handler == alarm.handler && other.argument == alarm.argument; });
+            if (next != 0u && !present)
+                {
+                // Keep the alarm's cadence, but do not try to catch up on whole periods that were missed.
+                const uint64_t period = std::max<uint64_t>(next, 100u);
+                const uint64_t base = alarm.dueCycle + period < currentCycle ? currentCycle : alarm.dueCycle;
+                // [legendia] Debug: PS2X_IOP_ALARM_RATE=1 prints, per second of IOP time, how often each alarm ran and
+                // how many of its periods were dropped (a sound driver's tick that is dropped slows its music).
+                static const bool s_rate = std::getenv("PS2X_IOP_ALARM_RATE") != nullptr;
+                if (s_rate)
+                {
+                    struct Rate { uint32_t handler; uint64_t fired, dropped; };
+                    static std::vector<Rate> s_rates;
+                    static uint64_t s_secondEnd = currentCycle + kIopClockHz;
+                    auto r = std::find_if(s_rates.begin(), s_rates.end(), [&](const Rate &x) { return x.handler == alarm.handler; });
+                    if (r == s_rates.end())
+                        r = s_rates.insert(s_rates.end(), Rate{alarm.handler, 0, 0});
+                    ++r->fired;
+                    if (base == currentCycle && currentCycle > alarm.dueCycle)
+                        r->dropped += (currentCycle - alarm.dueCycle) / period;
+                    if (currentCycle >= s_secondEnd)
+                    {
+                        for (auto &x : s_rates)
+                        {
+                            std::fprintf(stderr, "[iop-alarm] handler %06x: %llu runs, %llu periods dropped in 1 s%c", x.handler,
+                                         static_cast<unsigned long long>(x.fired), static_cast<unsigned long long>(x.dropped), 10);
+                            x.fired = x.dropped = 0;
+                        }
+                        s_secondEnd += kIopClockHz;
+                    }
+                }
+                m_alarms.push_back({alarm.handler, alarm.argument, alarm.gp, base + period});
+            }
+        }
+    }
+
+    uint64_t IopKernel::nextAlarmCycle(uint64_t fallback) const noexcept
+    {
+        for (const Alarm &alarm : m_alarms)
+            fallback = std::min(fallback, alarm.dueCycle);
+        return fallback;
     }
 
     void IopKernel::cleanupDeadThreads()
     {
+        m_schedValid = false; // [legendia] thread states may change (beginNextReady)
         if (!m_maybeDeadThreads)
             return;
         m_maybeDeadThreads = false;
@@ -780,10 +1025,19 @@ namespace ps2x::iop::detail
                 (void)m_memory.freeAllocation(thread->second.stackBase);
             thread = m_threads.erase(thread);
         }
+        rebuildThreadList();
+    }
+
+    void IopKernel::rebuildThreadList()
+    {
+        m_threadList.clear();
+        for (auto &[id, thread] : m_threads)
+            m_threadList.push_back(&thread);
     }
 
     void IopKernel::terminateThreadsInRange(uint32_t base, uint32_t size)
     {
+        m_schedValid = false; // [legendia] thread states may change (beginNextReady)
         for (auto &[id, thread] : m_threads)
         {
             const uint32_t pc = IopMemory::physicalAddress(thread.cpu.pc);

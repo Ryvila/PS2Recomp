@@ -1,0 +1,316 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// [legendia] PC renderer: the GS VRAM lives on the GPU (gs/pc/). This shader does every write to it, one
+// pixel per invocation, in the GS's own layout (gs_addr.h):
+//   1 a render target's pages back into the VRAM (colour converted to the target's format, depth scaled)
+//   2 a host -> local transfer from a staging buffer (the GIF's packed pixels)
+//   3, 4 a local -> local copy (read into a temporary buffer, then write: overlapping rectangles copy as the GS does)
+//   5 a CLUT load: the CLUT buffer as it was (previous slot) with the loaded entries replaced, into a new slot
+//   8 the top byte (c.x) of every word of a rectangle of pages: what PSMCT32 draws leave there in a Z24 buffer
+//   9 a run of host -> local transfer chunks (mode 2 for each, from descriptors)
+//   10 [legendia] the PC texture cache (gs/pc/textures/texture_cache.cpp tcRunDecodes): a texture's raw texel values in row order
+//   11 [legendia] a CLUT from a copy of a CT32 target (gs/pc/vram/clut_snapshot.cpp clutSnapToRing): 256 entries into a slot
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uImg;                     // mode 1: the target image
+layout(set = 0, binding = 1, std430) buffer Aux { uint aux[]; };         // staging / temporary / CLUT slots
+layout(set = 0, binding = 2, std430) buffer Vram { uint vram[]; };
+layout(set = 0, binding = 8, std430) readonly buffer PageTable { uint pt[]; }; // [legendia] logical -> physical page
+layout(set = 0, binding = 4, std430) readonly buffer Swizzle { uint swz[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Descs { ivec4 desc[]; };  // mode 7: two per CLUT load, 9: three per chunk
+
+#define GS_VRAM_WRITE
+int mode = 0; // (global: the debug write hooks read it)
+#ifdef PS2X_WAR_DEBUG
+layout(set = 0, binding = 9, std430) buffer WarDbg { uint wardbg[]; };
+uint warGen = 0u;
+// Every write marks the physical page (and a CLUT slot its index after the pool's) with this dispatch's generation.
+#define WAR_WRITE_HOOK(slot) if (warGen != 0u) wardbg[slot] = warGen | (uint(mode) << 20);
+#define WAR_CLUT_HOOK(slot) if (warGen != 0u && id == 0u) wardbg[4200u + (slot)] = warGen | (uint(mode) << 20);
+#endif
+#include "gs_addr.h"
+#ifndef WAR_CLUT_HOOK
+#define WAR_CLUT_HOOK(slot)
+#endif
+
+layout(push_constant, std430) uniform Push
+{
+    ivec4 a;     // mode, psm, base (blocks), buffer width (64 pixels)
+    ivec4 b;     // per mode, see below
+    ivec4 c;
+    uvec4 mask[4]; // mode 1: the pages to write (512 bits)
+#ifdef PS2X_WAR_DEBUG
+    uvec4 war;     // x: the generation of a dispatch that writes (0: none)
+#endif
+} p;
+
+void main()
+{
+    uint id = gl_GlobalInvocationID.x;
+    mode = p.a.x;
+#ifdef PS2X_WAR_DEBUG
+    warGen = p.war.x;
+#endif
+    uint psm = uint(p.a.y), bp = uint(p.a.z), bw = uint(p.a.w);
+    if (mode == 1)
+    {
+        // b: target width, first row, rows, depth (1); c.x: depth scale (float bits); a.z: the target's FBP * 32;
+        // c.y: the image scale S. The first sub-pixel of each GS pixel is written back: primitive
+        // edges cover it exactly as the GS covers the pixel (see emit in Submit); its colour is that of its own
+        // centre, 0.375 GS pixels from the GS's sampling point at scale 4 (pc_draw.frag main).
+        uint width = uint(p.b.x), rows = uint(p.b.z);
+        if (id >= width * rows)
+            return;
+        uint x = id % width, y = uint(p.b.y) + id / width;
+        uint pw = 64u, ph = (psm == 0x02u || psm == 0x0Au || psm == 0x32u || psm == 0x3Au) ? 64u : 32u;
+        uint page = (bp / 32u + (y / ph) * ((max(bw, 1u) * 64u) / pw) + x / pw) & 511u;
+        if ((p.mask[page >> 7][(page >> 5) & 3u] & (1u << (page & 31u))) == 0u)
+            return;
+        uint v;
+        if (p.b.w != 0)
+        {
+            float scale = intBitsToFloat(p.c.x);
+            uint S = uint(max(p.c.y, 1));
+            float d = texelFetch(uImg, ivec2(x * S, y * S), 0).r;
+            float z = floor(d * scale + 0.5);
+            if (scale > 16777216.5) // Z32: a float holds 24 bits; the top value clamps below 2^32
+                v = d >= 1.0 ? 0xFFFFFFFFu : uint(min(z, 4294967040.0));
+            else
+                v = uint(min(z, scale - 1.0));
+        }
+        else
+        {
+            uint S = uint(max(p.c.y, 1));
+            uvec4 c = uvec4(round(texelFetch(uImg, ivec2(x * S, y * S), 0) * 255.0));
+            if (psm == 0x02u || psm == 0x0Au)
+                v = (c.r >> 3) | ((c.g >> 3) << 5) | ((c.b >> 3) << 10) | ((c.a & 0x80u) != 0u ? 0x8000u : 0u);
+            else
+                v = c.r | (c.g << 8) | (c.b << 16) | (c.a << 24);
+        }
+        gsWritePixel(psm, bp, bw, x, y, v);
+    }
+    else if (mode == 2)
+    {
+        // b: DSAX, DSAY, RRW, first pixel index of this chunk; c: pixels, bits per pixel
+        if (id >= uint(p.c.x))
+            return;
+        uint bpp = uint(p.c.y);
+        uint g = uint(p.b.w) + id;
+        uint x = (uint(p.b.x) + g % uint(p.b.z)) & 2047u, y = (uint(p.b.y) + g / uint(p.b.z)) & 2047u;
+        uint bo = id * bpp;
+        uint sh = bo & 31u;
+        uint v = aux[bo >> 5] >> sh;
+        if (sh + bpp > 32u)
+            v |= aux[(bo >> 5) + 1u] << (32u - sh);
+        if (bpp < 32u)
+            v &= (1u << bpp) - 1u;
+        gsWritePixel(psm, bp, bw, x, y, v);
+    }
+    else if (mode == 9)
+    {
+        // A run of host -> local transfer chunks (b.x: chunks), chunk n in workgroup row n. desc, three per chunk:
+        // psm, DBP, DBW, the chunk's first word in aux | DSAX, DSAY, RRW, first pixel index | pixels, bits per pixel.
+        uint n = gl_WorkGroupID.y;
+        ivec4 d0 = desc[n * 3u], d1 = desc[n * 3u + 1u], d2 = desc[n * 3u + 2u];
+        if (id >= uint(d2.x))
+            return;
+        uint bpp = uint(d2.y), base = uint(d0.w);
+        uint g = uint(d1.w) + id;
+        uint x = (uint(d1.x) + g % uint(d1.z)) & 2047u, y = (uint(d1.y) + g / uint(d1.z)) & 2047u;
+        uint bo = id * bpp;
+        uint sh = bo & 31u;
+        uint v = aux[base + (bo >> 5)] >> sh;
+        if (sh + bpp > 32u)
+            v |= aux[base + (bo >> 5) + 1u] << (32u - sh);
+        if (bpp < 32u)
+            v &= (1u << bpp) - 1u;
+        gsWritePixel(uint(d0.x), uint(d0.y), uint(max(d0.z, 1)), x, y, v);
+    }
+    else if (mode == 3 || mode == 4)
+    {
+        // b: SSAX/DSAX, SSAY/DSAY, RRW, RRH
+        uint w = uint(p.b.z), h = uint(p.b.w);
+        if (id >= w * h)
+            return;
+        uint x = (uint(p.b.x) + id % w) & 2047u, y = (uint(p.b.y) + id / w) & 2047u;
+        if (mode == 3)
+            aux[id] = gsReadPixel(psm, bp, bw, x, y);
+        else
+            gsWritePixel(psm, bp, bw, x, y, aux[id]);
+    }
+    else if (mode == 6)
+    {
+        // A target's pages from the VRAM into aux (row-major, the target's width, from row b.y), as the image holds
+        // them: RGBA8 (CT16 expanded, CT24 with alpha 0) or the depth as a float. b: width, first row, rows, depth;
+        // c.x: depth scale (float bits); mask: the pages.
+        // Scaled (c.y = S): one invocation per image pixel, the value of the GS pixel it lies in.
+        uint S = uint(max(p.c.y, 1));
+        uint width = uint(p.b.x), rows = uint(p.b.z);
+        if (id >= width * rows * S * S)
+            return;
+        uint x = (id % (width * S)) / S, y = uint(p.b.y) + (id / (width * S)) / S;
+        uint ph = (psm == 0x02u || psm == 0x0Au || psm == 0x32u || psm == 0x3Au) ? 64u : 32u;
+        uint page = (bp / 32u + (y / ph) * max(bw, 1u) + x / 64u) & 511u;
+        if ((p.mask[page >> 7][(page >> 5) & 3u] & (1u << (page & 31u))) == 0u)
+            return;
+        uint v = gsReadPixel(psm, bp, bw, x, y);
+        if (p.b.w != 0)
+            v = floatBitsToUint(float(v) / intBitsToFloat(p.c.x));
+        else if (psm == 0x02u || psm == 0x0Au)
+            v = ((v & 0x1Fu) << 3) | (((v >> 5) & 0x1Fu) << 11) | (((v >> 10) & 0x1Fu) << 19) | ((v & 0x8000u) != 0u ? 0x80000000u : 0u);
+        else if (psm == 0x01u)
+            v &= 0x00FFFFFFu;
+        aux[id] = v;
+    }
+    else if (mode == 8)
+    {
+        // The pages of a rectangle of a 512-wide buffer (b.x base page, b.y x0 | y0 << 8, b.z width | height << 8):
+        // one invocation per word of those pages only (the whole VRAM was 1M invocations, up to 76 times a frame).
+        uint k = id / 2048u, pw = uint(p.b.z) & 255u, ph = (uint(p.b.z) >> 8) & 255u;
+        if (pw == 0u || k >= pw * ph)
+            return;
+        uint page = (uint(p.b.x) + (uint(p.b.y) & 255u) + k % pw + (((uint(p.b.y) >> 8) & 255u) + k / pw) * 8u) & 511u;
+        uint w = page * 2048u + id % 2048u;
+        uint physical = vramIndex(w);
+        WAR_WRITE_HOOK(physical >> 11);
+        vram[physical] = (vram[physical] & 0x00FFFFFFu) | (uint(p.c.x) << 24);
+    }
+    else if (mode == 7)
+    {
+        // A run of CLUT loads (b.x: the slot before the first + 1, b.y: loads): every entry follows the CLUT buffer
+        // through the loads in order. desc: CPSM, CBP, CSM, CBW | COU, COV, first | entries << 16 | T4 << 30, slot |
+        // page table version.
+        // [legendia] One invocation per load (y) and entry (x), all at once: an entry's value after load n is the one
+        // the last load up to n that defines it gave (a load on the GPU covering it, or a load the CPU did, whose slot
+        // holds all of it), else the slot before the run. (Before: one invocation per entry walked the loads in turn,
+        // a dependent VRAM read each, ~65 us per dispatch with the GPU otherwise idle.) The run writes only the slots of
+        // its GPU loads and reads only the slot before it and the CPU's slots.
+        if (id >= 256u || int(gl_GlobalInvocationID.y) >= p.b.y)
+            return;
+        uint i = id;
+        int n = int(gl_GlobalInvocationID.y);
+        ivec4 dn = desc[n * 3 + 1];
+        if ((uint(dn.z) & 0x80000000u) != 0u)
+            return; // (a load the CPU did: its slot is written)
+        uint v = p.b.x == 0 ? 0u : aux[(uint(p.b.x) - 1u) * 256u + i];
+        for (int m = n; m >= 0; --m)
+        {
+            ivec4 d0 = desc[m * 3], d1 = desc[m * 3 + 1], d2 = desc[m * 3 + 2];
+            uint info = uint(d1.z), slot = uint(d1.w);
+            if ((info & 0x80000000u) != 0u)
+            {
+                v = aux[slot * 256u + i];
+                break;
+            }
+            uint base = info & 0xFFFFu, cnt = (info >> 16) & 0x3FFFu;
+            if (i >= base && i < base + cnt)
+            {
+                ptBase = uint(d2.x) * 512u; // [legendia] the page table version of that load
+                uint cpsm = uint(d0.x), cbp = uint(d0.y), csm = uint(d0.z), cbw = uint(d0.w);
+                uint cou = uint(d1.x), cov = uint(d1.y);
+                bool t4 = (info & 0x40000000u) != 0u;
+                uint k = i - base, x, y;
+                if (csm == 0u)
+                {
+                    if (t4) { x = k & 7u; y = k >> 3; }
+                    else
+                    {
+                        uint j = (k & 0xE7u) | ((k & 0x08u) << 1) | ((k & 0x10u) >> 1);
+                        x = j & 15u;
+                        y = j >> 4;
+                    }
+                }
+                else
+                {
+                    x = cou * 16u + k;
+                    y = cov;
+                }
+                v = gsReadPixel(cpsm, cbp, csm == 0u ? 1u : max(cbw, 1u), x, y);
+                break;
+            }
+        }
+        uint slotN = uint(dn.w);
+        aux[slotN * 256u + i] = v;
+        WAR_CLUT_HOOK(slotN);
+    }
+    else if (mode == 11)
+    {
+        // b: the CSM1 16x16 load's position in the target (pixels), the slot; c.y: the image scale S. The first
+        // sub-pixel of each pixel, as the write-back (mode 1) reads it.
+        if (id >= 256u)
+            return;
+        uint j = (id & 0xE7u) | ((id & 0x08u) << 1) | ((id & 0x10u) >> 1);
+        uint S = uint(max(p.c.y, 1));
+        uvec4 c = uvec4(round(texelFetch(uImg, ivec2((uint(p.b.x) + (j & 15u)) * S, (uint(p.b.y) + (j >> 4)) * S), 0) * 255.0));
+        aux[uint(p.b.z) * 256u + id] = c.r | (c.g << 8) | (c.b << 16) | (c.a << 24);
+        WAR_CLUT_HOOK(uint(p.b.z));
+    }
+    else if (mode == 10)
+    {
+        // b: the rectangle (x0, y0, w, h) of the texture at a (psm, TBP0, TBW); c: the entry's first word in aux, the
+        // packed width (4, 8, 16, 32 bits: 24-bit values take a word), the value's width, the page table version. The entry: a header (x0 | y0
+        // << 16, w | h << 16, the value's width), then the values in row order, packed from bit 0 of each word. One
+        // word per invocation (no two write the same word).
+        uint x0 = uint(p.b.x), y0 = uint(p.b.y), w = uint(p.b.z), h = uint(p.b.w);
+        uint e = uint(p.c.x), sb = uint(p.c.y);
+        ptBase = uint(p.c.w) * 512u; // through the page table version of the bind (c.w; every version bound)
+        uint per = 32u / sb, total = w * h;
+        if (id == 0u)
+        {
+            aux[e] = x0 | (y0 << 16);
+            aux[e + 1u] = w | (h << 16);
+            aux[e + 2u] = uint(p.c.z);
+        }
+        if (id * per >= total)
+            return;
+        uint word = 0u;
+        for (uint k = 0u; k < per; ++k)
+        {
+            uint t = id * per + k;
+            if (t >= total)
+                break;
+            uint ty = t / w, tx = t - ty * w;
+            word |= gsReadPixel(psm, bp, bw, (x0 + tx) & 2047u, (y0 + ty) & 2047u) << (k * sb);
+        }
+        aux[e + 3u + id] = word;
+    }
+    else if (mode == 5)
+    {
+        // a: 5, CLUT format (CPSM, CT32 or CT16), CBP, CSM; b: previous slot + 1 (0: none), new slot, first entry,
+        // entries; c: CBW, COU, COV, T4 (1)
+        if (id >= 256u)
+            return;
+        uint slot = uint(p.b.y), base = uint(p.b.z), n = uint(p.b.w);
+        uint i = id;
+        uint v;
+        if (i >= base && i < base + n)
+        {
+            uint k = i - base, x, y;
+            if (p.a.w == 0) // CSM1
+            {
+                if (p.c.w != 0)
+                {
+                    x = k & 7u;
+                    y = k >> 3;
+                }
+                else
+                {
+                    uint j = (k & 0xE7u) | ((k & 0x08u) << 1) | ((k & 0x10u) >> 1);
+                    x = j & 15u;
+                    y = j >> 4;
+                }
+            }
+            else // CSM2
+            {
+                x = uint(p.c.y) * 16u + k;
+                y = uint(p.c.z);
+            }
+            uint cbw = p.a.w == 0 ? 1u : max(uint(p.c.x), 1u);
+            v = gsReadPixel(psm, bp, cbw, x, y);
+        }
+        else
+            v = p.b.x == 0 ? 0u : aux[(uint(p.b.x) - 1u) * 256u + i];
+        aux[slot * 256u + i] = v;
+        WAR_CLUT_HOOK(slot);
+    }
+}

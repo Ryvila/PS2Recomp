@@ -1403,8 +1403,8 @@ void register_code_generator_tests()
                     std::string(name) + " writes VF and must not overwrite ACC";
                 t.IsTrue(code.find("ctx->vu0_acc = res") == std::string::npos,
                          message.c_str());
-                t.IsTrue(code.find("PS2_VADD(ctx->vu0_acc") != std::string::npos ||
-                             code.find("PS2_VSUB(ctx->vu0_acc") != std::string::npos,
+                t.IsTrue(code.find("PS2_VMADD(ctx->vu0_acc") != std::string::npos ||
+                             code.find("PS2_VMSUB(ctx->vu0_acc") != std::string::npos,
                          (std::string(name) + " must still read ACC").c_str());
             }
 
@@ -1430,7 +1430,8 @@ void register_code_generator_tests()
                          "OPM source Fs must be permuted to y,z,x");
                 t.IsTrue(code->find("_MM_SHUFFLE(3,1,0,2)") != std::string::npos,
                          "OPM source Ft must be permuted to z,x,y");
-                t.IsTrue(code->find("PS2_VMUL(fs_yzx, ft_zxy)") != std::string::npos,
+                t.IsTrue(code->find("PS2_VMUL(fs_yzx, ft_zxy)") != std::string::npos ||
+                             code->find("PS2_VMSUB(ctx->vu0_acc, fs_yzx, ft_zxy)") != std::string::npos,
                          "OPM product must use the permuted operands");
             }
 
@@ -1699,6 +1700,13 @@ void register_code_generator_tests()
                      "backward internal branch should no longer emit an unconditional cooperative-yield call");
             t.IsTrue(generated.find("goto label_1104;") != std::string::npos,
                      "backward internal branch should still re-enter the in-function label when it keeps the current slice");
+            // [legendia] EE cycles, PCSX2's model in 1/8 cycles: NOP 9, BEQ 11.
+            t.IsTrue(generated.find("runtime->eeAddCycles8(9u);\nlabel_1104:") != std::string::npos,
+                     "the straight-line run before a label should add its cost on the fallthrough path only");
+            t.IsTrue(generated.find("runtime->eeEndBlock(29u);") != std::string::npos,
+                     "the loop block (nop, beq, delay-slot nop) should close with 9 + 11 + 9 eighths");
+            t.IsTrue(generated.find("runtime->eeEndBlock(9u);") != std::string::npos,
+                     "a function falling off its end should close its last block");
         });
 
         tc.Run("branch-likely places delay slot only in taken path", [](TestCase &t) {

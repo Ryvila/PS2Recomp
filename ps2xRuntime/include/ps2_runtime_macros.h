@@ -13,6 +13,8 @@
 #endif
 
 #include "ps2_runtime.h"
+#include "ps2_softfloat.h"
+#include "ps2_softfloat_simd.h"
 
 static inline int32_t Ps2ExtractEpi32(__m128i v, int index)
 {
@@ -145,11 +147,9 @@ static inline uint32_t ps2_plzcw32(uint32_t x)
 //   - exponent 0 is zero whatever the mantissa holds;
 //   - a result of 2^129 or more saturates to +-0x7FFFFFFF, one below 2^-126 becomes +-0;
 //   - x/0 gives +-0x7FFFFFFF.
-// A host float cannot hold the exponent-255 values, so anything that touches them is computed in double.
-// That path is rare and kept out of line; the inline part is the host operation and a range check.
-// One case is left to the host: ADD.S/SUB.S/MUL.S and the vector operations do not look for an operand with
-// exponent 0 and a non-zero mantissa, so it takes part with its tiny host value instead of as zero.
-// Checked against the hardware results in ps2autotests (tests/cpu/ee_fpu).
+// The arithmetic itself (truncation, the cut addend, the Booth multiplier, the digit-recurrence divider) is
+// bit-exact with the hardware: ps2_softfloat.h, with inline fast paths below. Checked against the hardware results
+// in ps2autotests (tests/cpu/ee_fpu).
 #if defined(_MSC_VER)
 #define PS2_FLOAT_NOINLINE __declspec(noinline)
 #else
@@ -178,203 +178,355 @@ inline double ps2_to_double(float x)
     return static_cast<double>(x);
 }
 
-inline float ps2_from_double(double d)
-{
-    const double magnitude = std::fabs(d);
-    const uint32_t sign = std::signbit(d) ? PS2_FLOAT_SIGN_MASK : 0u;
-    if (magnitude >= 0x1p129)
-        return std::bit_cast<float>(sign | PS2_FLOAT_MAX_BITS);
-    if (magnitude < 0x1p-126)
-        return std::bit_cast<float>(sign);
-    if (magnitude >= 0x1p128)
-    {
-        // Convert one exponent lower, then put the exponent back as 255.
-        const uint32_t b = std::bit_cast<uint32_t>(static_cast<float>(d * 0.5));
-        if ((b & PS2_FLOAT_EXP_MASK) == PS2_FLOAT_EXP_MASK)
-            return std::bit_cast<float>(sign | PS2_FLOAT_MAX_BITS);
-        return std::bit_cast<float>(b + 0x00800000u);
-    }
-    // A value that rounds up to 2^128 comes out as the host's Inf pattern, which is 2^128 on the PS2.
-    return static_cast<float>(d);
-}
-
-PS2_FLOAT_NOINLINE inline float ps2_fadd_slow(float a, float b)
-{
-    // Zero operands and results end up here too; the host result is right for them.
-    const float r = a + b;
-    if (!(ps2_fspecial(a) | ps2_fspecial(b) | ps2_fspecial(r)))
-        return r;
-    return ps2_from_double(ps2_to_double(a) + ps2_to_double(b));
-}
-
-PS2_FLOAT_NOINLINE inline float ps2_fsub_slow(float a, float b)
-{
-    // Zero operands and results end up here too; the host result is right for them.
-    const float r = a - b;
-    if (!(ps2_fspecial(a) | ps2_fspecial(b) | ps2_fspecial(r)))
-        return r;
-    return ps2_from_double(ps2_to_double(a) - ps2_to_double(b));
-}
-
-PS2_FLOAT_NOINLINE inline float ps2_fmul_slow(float a, float b)
-{
-    // Zero operands and results end up here too; the host result is right for them.
-    const float r = a * b;
-    if (!(ps2_fspecial(a) | ps2_fspecial(b) | ps2_fspecial(r)))
-        return r;
-    return ps2_from_double(ps2_to_double(a) * ps2_to_double(b));
-}
-
-// A zero divisor gives +-max with the sign of fs xor ft.
-PS2_FLOAT_NOINLINE inline float ps2_fdiv_slow(float a, float b)
-{
-    const uint32_t ua = std::bit_cast<uint32_t>(a);
-    const uint32_t ub = std::bit_cast<uint32_t>(b);
-    if ((ub & PS2_FLOAT_EXP_MASK) == 0u)
-        return std::bit_cast<float>(((ua ^ ub) & PS2_FLOAT_SIGN_MASK) | PS2_FLOAT_MAX_BITS);
-    const float r = a / b;
-    if (!(ps2_fspecial(a) | ps2_fspecial(b) | ps2_fspecial(r)))
-        return r;
-    return ps2_from_double(ps2_to_double(a) / ps2_to_double(b));
-}
-
-// sqrt(|ft|); the result is never negative, sqrt(-0) is +0.
-PS2_FLOAT_NOINLINE inline float ps2_fsqrt_slow(float a)
-{
-    if ((std::bit_cast<uint32_t>(a) & PS2_FLOAT_EXP_MASK) == 0u)
-        return 0.0f;
-    return ps2_from_double(std::sqrt(std::fabs(ps2_to_double(a))));
-}
-
-// fs / sqrt(|ft|). The sign of ft is ignored everywhere, so a zero ft gives +-max with the sign of fs alone.
-PS2_FLOAT_NOINLINE inline float ps2_frsqrt_slow(float a, float b)
-{
-    if ((std::bit_cast<uint32_t>(b) & PS2_FLOAT_EXP_MASK) == 0u)
-        return std::bit_cast<float>((std::bit_cast<uint32_t>(a) & PS2_FLOAT_SIGN_MASK) | PS2_FLOAT_MAX_BITS);
-    // The root is rounded to a float before the division, as on the hardware.
-    const float root = ps2_from_double(std::sqrt(std::fabs(ps2_to_double(b))));
-    return ps2_from_double(ps2_to_double(a) / static_cast<double>(root));
-}
-
-// True when a, b and the host result r are all normal numbers, so r is also the PS2 result.
-inline bool ps2_fall_normal(float a, float b, float r)
-{
-    // Doubling drops the sign; adding one exponent step wraps exponent 255 round to 0 next to exponent 0.
-    const uint32_t sa = std::bit_cast<uint32_t>(a) * 2u + 0x01000000u;
-    const uint32_t sb = std::bit_cast<uint32_t>(b) * 2u + 0x01000000u;
-    const uint32_t sr = std::bit_cast<uint32_t>(r) * 2u + 0x01000000u;
-    uint32_t lowest = sa < sb ? sa : sb;
-    lowest = lowest < sr ? lowest : sr;
-    return lowest >= 0x02000000u;
-}
-
-// The same test on the result alone. An exponent-255 operand always leaves exponent 255 in the host result
+// True when the host result r is a normal number. An exponent-255 operand always leaves exponent 255 in the host result
 // of an addition, subtraction or multiplication (Inf or NaN), so this finds those operands as well.
 inline bool ps2_fnormal(float r)
 {
     return (std::bit_cast<uint32_t>(r) * 2u + 0x01000000u) >= 0x02000000u;
 }
 
-inline float ps2_fadd(float a, float b)
+// [legendia] EE FPU arithmetic, bit-exact with the hardware (ps2_softfloat.h; checked against ps2autotests
+// tests/cpu/ee_fpu, see ps2xTest/src/ps2_fpu_hw_tests.cpp). Each operation has an inline fast path that gives the
+// same bits as the exact model, proven case by case below and checked against it on random and edge operands
+// (ps2xTest PS2FpuHardware). Everything else goes to the exact model.
+PS2_FLOAT_NOINLINE inline float ps2_fadd_exact(uint32_t a, uint32_t b) { return std::bit_cast<float>(ps2sf::add(a, b).bits); }
+PS2_FLOAT_NOINLINE inline float ps2_fmul_exact(uint32_t a, uint32_t b) { return std::bit_cast<float>(ps2sf::mul(a, b).bits); }
+template <bool Sub>
+PS2_FLOAT_NOINLINE inline float ps2_fmadd_exact(uint32_t acc, uint32_t a, uint32_t b)
 {
-    const float r = a + b;
-    return ps2_fnormal(r) ? r : ps2_fadd_slow(a, b);
+    return std::bit_cast<float>(ps2sf::mulAdd<Sub>(acc, a, b).bits);
 }
 
-inline float ps2_fsub(float a, float b)
+// A host result in round-toward-zero that is certainly the PS2 result's range: normal, and not +-FLT_MAX, which is
+// also what an overflow into exponent 255 (an ordinary PS2 number) leaves in round-toward-zero.
+inline bool ps2_frz_normal(float r)
 {
-    const float r = a - b;
-    return ps2_fnormal(r) ? r : ps2_fsub_slow(a, b);
+    return ps2_fnormal(r) && (std::bit_cast<uint32_t>(r) & 0x7FFFFFFFu) != 0x7F7FFFFFu;
+}
+
+// ADD.S. The hardware first cuts the smaller operand (exponent difference d) down to the bits from d - 1 up,
+// then adds exactly and truncates. With the host in round-toward-zero (MXCSR, set by the EE thread) the host sum of
+// the cut operands is that same truncated sum whenever it is a normal number below FLT_MAX; a zero sum of operands
+// with exponents of 24 or more is an exact cancellation (+0 on both). d >= 25 leaves the larger operand. An
+// operand with exponent 0 is zero: the result is the other operand, and two zeros give -0 only when both are
+// negative. Exponent 255 and results outside those ranges go to the exact model.
+inline float ps2_fadd_bits(uint32_t ua, uint32_t ub)
+{
+    const uint32_t ea = (ua >> 23) & 0xFFu, eb = (ub >> 23) & 0xFFu;
+    if (ea == 0u || eb == 0u)
+        return std::bit_cast<float>(eb != 0u ? ub : ea != 0u ? ua : (ua & ub & 0x80000000u));
+    if (ea == 255u || eb == 255u)
+        return ps2_fadd_exact(ua, ub);
+    const int d = static_cast<int>(ea) - static_cast<int>(eb);
+    uint32_t ca = ua, cb = ub;
+    if (d >= 25)
+        return std::bit_cast<float>(ua);
+    if (d <= -25)
+        return std::bit_cast<float>(ub);
+    // With equal signs the cut never changes the truncated sum (ps2_softfloat_simd.h); only cut when they differ.
+    if (((ua ^ ub) & 0x80000000u) != 0u)
+    {
+        if (d > 0)
+            cb &= ~0u << (d - 1);
+        else if (d < 0)
+            ca &= ~0u << (-d - 1);
+    }
+    const float r = std::bit_cast<float>(ca) + std::bit_cast<float>(cb);
+    if (ps2_frz_normal(r))
+        return r;
+    if ((std::bit_cast<uint32_t>(r) & 0x7FFFFFFFu) == 0u && ea >= 24u && eb >= 24u)
+        return 0.0f;
+    return ps2_fadd_exact(ua, ub);
+}
+
+inline float ps2_fadd(float a, float b) { return ps2_fadd_bits(std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b)); }
+
+// SUB.S is ADD.S of the negated operand, including the signs of zero results.
+inline float ps2_fsub(float a, float b) { return ps2_fadd_bits(std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b) ^ 0x80000000u); }
+
+// MUL.S. An operand with exponent 0 gives a zero with the sign of a xor b. Otherwise the Booth multiplier's
+// product is the exact 48-bit mantissa product or that minus 2^15, so the PS2 result is the round-toward-zero host
+// product, or that minus 1 in its bit pattern when the subtraction borrows across the kept bits. A borrow needs the
+// exact product's bits below the kept ones (23, or 24 when the mantissa product needed renormalising) to be under
+// 2^15; only then is the Booth sum's bit 15 looked at. Exponent 255 operands and host products with exponent 1
+// (where the borrow could underflow), 255 or FLT_MAX go to the exact model.
+// The host product rb, less 1 when the Booth correction borrows (out of line: exact products only).
+PS2_FLOAT_NOINLINE inline float ps2_fmul_borrow(uint32_t am, uint32_t bm, uint32_t rb)
+{
+    return std::bit_cast<float>(rb - (ps2sf::boothCorrection(am, bm) != 0u ? 1u : 0u));
 }
 
 inline float ps2_fmul(float a, float b)
 {
     const float r = a * b;
-    return ps2_fnormal(r) ? r : ps2_fmul_slow(a, b);
+    const uint32_t ua = std::bit_cast<uint32_t>(a), ub = std::bit_cast<uint32_t>(b);
+    const uint32_t ea = (ua >> 23) & 0xFFu, eb = (ub >> 23) & 0xFFu;
+    const uint32_t rb = std::bit_cast<uint32_t>(r), er = (rb >> 23) & 0xFFu;
+    if (ea - 1u < 254u && eb - 1u < 254u && er >= 2u && ps2_frz_normal(r))
+    {
+        const uint32_t am = (ua & 0x7FFFFFu) | 0x800000u, bm = (ub & 0x7FFFFFu) | 0x800000u;
+        const uint64_t full = static_cast<uint64_t>(am) * bm;
+        const uint32_t low = static_cast<uint32_t>(full) & (er == ea + eb - 126u ? 0xFFFFFFu : 0x7FFFFFu);
+        if (low >= 0x8000u)
+            return r;
+        return ps2_fmul_borrow(am, bm, rb);
+    }
+    if (ea == 0u || eb == 0u)
+        return std::bit_cast<float>((ua ^ ub) & 0x80000000u);
+    return ps2_fmul_exact(ua, ub);
 }
 
+// MADD.S / MSUB.S: ACC +- fs*ft. A product that cannot be an overflow (operand exponents 1..254, host product
+// normal below FLT_MAX) is ps2_fmul's and is then added like ADD.S; an overflowed product makes the result +-max
+// whatever ACC is, which the exact model handles with everything else.
+inline bool ps2_fmul_no_overflow(float a, float b, float r)
+{
+    const uint32_t ea = (std::bit_cast<uint32_t>(a) >> 23) & 0xFFu, eb = (std::bit_cast<uint32_t>(b) >> 23) & 0xFFu;
+    return (ea == 0u || eb == 0u) || (ea != 255u && eb != 255u && ps2_frz_normal(r));
+}
+
+inline float ps2_fmadd(float acc, float a, float b)
+{
+    const float r = a * b;
+    return ps2_fmul_no_overflow(a, b, r) ? ps2_fadd(acc, ps2_fmul(a, b))
+                                         : ps2_fmadd_exact<false>(std::bit_cast<uint32_t>(acc), std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b));
+}
+
+inline float ps2_fmsub(float acc, float a, float b)
+{
+    const float r = a * b;
+    return ps2_fmul_no_overflow(a, b, r) ? ps2_fsub(acc, ps2_fmul(a, b))
+                                         : ps2_fmadd_exact<true>(std::bit_cast<uint32_t>(acc), std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b));
+}
+
+// DIV.S, SQRT.S, RSQRT.S: the hardware's digit recurrence leaves the truncated quotient or one ulp above it,
+// depending on the final partial remainder, so there is no shortcut; the recurrence itself runs (25 steps).
 inline float ps2_fdiv(float a, float b)
 {
-    const float r = a / b;
-    return ps2_fall_normal(a, b, r) ? r : ps2_fdiv_slow(a, b);
+    return std::bit_cast<float>(ps2sf::div(std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b)).bits);
 }
 
 inline float ps2_fsqrt(float a)
 {
-    const float r = std::sqrt(a);
-    return ps2_fall_normal(a, a, r) ? r : ps2_fsqrt_slow(a);
+    return std::bit_cast<float>(ps2sf::sqrt(std::bit_cast<uint32_t>(a)).bits);
 }
 
 inline float ps2_frsqrt(float a, float b)
 {
-    const float r = a / std::sqrt(b);
-    return ps2_fall_normal(a, b, r) ? r : ps2_frsqrt_slow(a, b);
+    return std::bit_cast<float>(ps2sf::rsqrt(std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b)).bits);
 }
 
-enum class Ps2VecOp
-{
-    Add,
-    Sub,
-    Mul
-};
-
-// Lane by lane through the scalar helpers; only reached when a result lane has exponent 255.
-PS2_FLOAT_NOINLINE inline __m128 ps2_vslow(__m128 a, __m128 b, Ps2VecOp op)
+// [legendia] VU0 macro-mode arithmetic (COP2 in EE code), with the same PS2 arithmetic as the FPU (ps2_softfloat.h;
+// PCSX2's soft-float model applies it to the VU FMAC as well). The SIMD fast paths are in ps2_softfloat_simd.h
+// (shared with the compiled VU1); when a lane does not qualify, every lane goes through the scalar function.
+// Lanes outside the dest mask are computed too and discarded by the caller's blend.
+// Lanes not in okMask through the scalar function; the others keep r.
+template <typename Fn>
+PS2_FLOAT_NOINLINE inline __m128 ps2_vlanes(__m128 a, __m128 b, __m128 r, uint32_t okMask, Fn fn)
 {
     alignas(16) float la[4], lb[4], lr[4];
     _mm_store_ps(la, a);
     _mm_store_ps(lb, b);
+    _mm_store_ps(lr, r);
     for (int i = 0; i < 4; ++i)
-    {
-        switch (op)
-        {
-        case Ps2VecOp::Add:
-            lr[i] = ps2_fadd_slow(la[i], lb[i]);
-            break;
-        case Ps2VecOp::Sub:
-            lr[i] = ps2_fsub_slow(la[i], lb[i]);
-            break;
-        default:
-            lr[i] = ps2_fmul_slow(la[i], lb[i]);
-            break;
-        }
-    }
+        if ((okMask & (1u << i)) == 0u)
+            lr[i] = fn(la[i], lb[i]);
     return _mm_load_ps(lr);
 }
 
-// r is the host result of a op b. As in ps2_fnormal, testing r alone finds every lane that needs the double
-// path. Results with exponent 0 are flushed to +-0.
-inline __m128 ps2_vfinish(__m128 a, __m128 b, __m128 r, Ps2VecOp op)
+PS2SF_INLINE __m128 ps2_vadd(__m128 a, __m128 b)
 {
-    const __m128i expMask = _mm_set1_epi32(0x7F800000);
-    const __m128i rexp = _mm_and_si128(_mm_castps_si128(r), expMask);
-    if (_mm_movemask_epi8(_mm_cmpeq_epi32(rexp, expMask)) != 0)
-        return ps2_vslow(a, b, op);
-    const __m128i flush = _mm_and_si128(_mm_cmpeq_epi32(rexp, _mm_setzero_si128()), _mm_set1_epi32(0x7FFFFFFF));
-    return _mm_castsi128_ps(_mm_andnot_si128(flush, _mm_castps_si128(r)));
+    uint32_t ok;
+    const __m128 r = ps2sf::simd::add(a, b, ok);
+    return ok == 0xFu ? r : ps2_vlanes(a, b, r, ok, [](float x, float y) { return ps2_fadd(x, y); });
 }
 
-inline __m128 ps2_vadd(__m128 a, __m128 b)
+PS2SF_INLINE __m128 ps2_vsub(__m128 a, __m128 b)
 {
-    return ps2_vfinish(a, b, _mm_add_ps(a, b), Ps2VecOp::Add);
+    uint32_t ok;
+    const __m128 r = ps2sf::simd::sub(a, b, ok);
+    return ok == 0xFu ? r : ps2_vlanes(a, b, r, ok, [](float x, float y) { return ps2_fsub(x, y); });
 }
 
-inline __m128 ps2_vsub(__m128 a, __m128 b)
+PS2SF_INLINE __m128 ps2_vmul(__m128 a, __m128 b)
 {
-    return ps2_vfinish(a, b, _mm_sub_ps(a, b), Ps2VecOp::Sub);
+    uint32_t ok;
+    const __m128 r = ps2sf::simd::mul(a, b, ok);
+    return ok == 0xFu ? r : ps2_vlanes(a, b, r, ok, [](float x, float y) { return ps2_fmul(x, y); });
 }
 
-inline __m128 ps2_vmul(__m128 a, __m128 b)
+// ACC +- fs * ft (MADD, MSUB, OPMSUB and their ACC forms).
+template <bool Sub>
+PS2_FLOAT_NOINLINE inline __m128 ps2_vmadd_lanes(__m128 acc, __m128 a, __m128 b);
+template <bool Sub>
+PS2SF_INLINE __m128 ps2_vmadd_t(__m128 acc, __m128 a, __m128 b)
 {
-    return ps2_vfinish(a, b, _mm_mul_ps(a, b), Ps2VecOp::Mul);
+    uint32_t ok;
+    const __m128 p = ps2sf::simd::mul(a, b, ok);
+    if (ok == 0xFu)
+        return Sub ? ps2_vsub(acc, p) : ps2_vadd(acc, p);
+    return ps2_vmadd_lanes<Sub>(acc, a, b);
+}
+
+template <bool Sub>
+PS2_FLOAT_NOINLINE inline __m128 ps2_vmadd_lanes(__m128 acc, __m128 a, __m128 b)
+{
+    alignas(16) float lc[4], la[4], lb[4], lr[4];
+    _mm_store_ps(lc, acc);
+    _mm_store_ps(la, a);
+    _mm_store_ps(lb, b);
+    for (int i = 0; i < 4; ++i)
+        lr[i] = Sub ? ps2_fmsub(lc[i], la[i], lb[i]) : ps2_fmadd(lc[i], la[i], lb[i]);
+    return _mm_load_ps(lr);
+}
+PS2SF_INLINE __m128 ps2_vmadd(__m128 acc, __m128 a, __m128 b) { return ps2_vmadd_t<false>(acc, a, b); }
+PS2SF_INLINE __m128 ps2_vmsub(__m128 acc, __m128 a, __m128 b) { return ps2_vmadd_t<true>(acc, a, b); }
+
+// [legendia] The same operations when only the lanes in R (bit i = lane i, x = bit 0) must come out right: the
+// generated code passes the instruction's dest field (vu_translator.cpp), and its blend discards the other lanes (the
+// MAC/status flags read only the dest lanes too). The SIMD checks then judge only those lanes, and a lane the
+// instruction does not write never sends the operation to the scalar model. The written lanes are bit-identical to
+// the full forms above.
+template <uint32_t R, typename Fn>
+PS2SF_INLINE __m128 ps2_vfixLanes(__m128 a, __m128 b, __m128 r, uint32_t ok, Fn fn)
+{
+    return (ok & R) == R ? r : ps2_vlanes(a, b, r, ok | (~R & 0xFu), fn);
+}
+
+template <uint32_t R>
+PS2SF_INLINE __m128 ps2_vadd_l(__m128 a, __m128 b)
+{
+    if constexpr (R == 0u)
+        return a;
+    else
+    {
+        uint32_t ok;
+        const __m128 r = ps2sf::simd::add(a, b, ok, R);
+        return ps2_vfixLanes<R>(a, b, r, ok, [](float x, float y) { return ps2_fadd(x, y); });
+    }
+}
+
+template <uint32_t R>
+PS2SF_INLINE __m128 ps2_vsub_l(__m128 a, __m128 b)
+{
+    if constexpr (R == 0u)
+        return a;
+    else
+    {
+        uint32_t ok;
+        const __m128 r = ps2sf::simd::sub(a, b, ok, R);
+        return ps2_vfixLanes<R>(a, b, r, ok, [](float x, float y) { return ps2_fsub(x, y); });
+    }
+}
+
+template <uint32_t R>
+PS2SF_INLINE __m128 ps2_vmul_l(__m128 a, __m128 b)
+{
+    if constexpr (R == 0u)
+        return a;
+    else
+    {
+        uint32_t ok;
+        const __m128 r = ps2sf::simd::mul(a, b, ok, R);
+        return ps2_vfixLanes<R>(a, b, r, ok, [](float x, float y) { return ps2_fmul(x, y); });
+    }
+}
+
+// The lanes in `lanes` through the scalar madd/msub model; the others are left as acc.
+template <bool Sub>
+PS2_FLOAT_NOINLINE inline __m128 ps2_vmadd_someLanes(__m128 acc, __m128 a, __m128 b, uint32_t lanes)
+{
+    alignas(16) float lc[4], la[4], lb[4];
+    _mm_store_ps(lc, acc);
+    _mm_store_ps(la, a);
+    _mm_store_ps(lb, b);
+    for (int i = 0; i < 4; ++i)
+        if (lanes & (1u << i))
+            lc[i] = Sub ? ps2_fmsub(lc[i], la[i], lb[i]) : ps2_fmadd(lc[i], la[i], lb[i]);
+    return _mm_load_ps(lc);
+}
+
+template <bool Sub, uint32_t R>
+PS2SF_INLINE __m128 ps2_vmadd_l(__m128 acc, __m128 a, __m128 b)
+{
+    if constexpr (R == 0u)
+        return acc;
+    else
+    {
+        uint32_t ok;
+        const __m128 p = ps2sf::simd::mul(a, b, ok, R);
+        if ((ok & R) == R)
+            return Sub ? ps2_vsub_l<R>(acc, p) : ps2_vadd_l<R>(acc, p);
+        return ps2_vmadd_someLanes<Sub>(acc, a, b, R);
+    }
+}
+
+// MAX / MINI: the raw words compared as sign-magnitude integers, as MAX.S / MIN.S.
+inline __m128 ps2_vmax(__m128 a, __m128 b) { return ps2sf::simd::max(a, b); }
+inline __m128 ps2_vmin(__m128 a, __m128 b) { return ps2sf::simd::min(a, b); }
+
+// VDIV / VSQRT / VRSQRT into Q (the FDIV unit; the same recurrence as the FPU).
+inline float ps2_vu_div(float fs, float ft) { return ps2_fdiv(fs, ft); }
+inline float ps2_vu_sqrt(float ft) { return ps2_fsqrt(ft); }
+inline float ps2_vu_rsqrt(float fs, float ft) { return ps2_frsqrt(fs, ft); }
+
+// [legendia] VCLIPw.xyz (macro mode): judges x, y, z of fs against +|w| and -|w| of ft and shifts the six flags into
+// the clip register, bit 0 = x > +|w|, 1 = x < -|w|, 2 = +y, 3 = -y, 4 = +z, 5 = -z. Compared as ordered integers like
+// the VU1 interpreter's CLIP (a w with exponent 0 counts as the largest denormal).
+inline uint32_t ps2_vclip(uint32_t clip, __m128 fs, __m128 ft, int wField)
+{
+    alignas(16) uint32_t v[4];
+    alignas(16) uint32_t t[4];
+    _mm_store_ps(reinterpret_cast<float *>(v), fs);
+    _mm_store_ps(reinterpret_cast<float *>(t), ft);
+    const uint32_t wBits = t[wField & 3];
+    const int32_t limit = (wBits & 0x7F800000u) != 0u ? static_cast<int32_t>(wBits & 0x7FFFFFFFu) : 0x007FFFFF;
+    uint32_t flags = 0u;
+    for (int i = 0; i < 3; ++i)
+    {
+        if (static_cast<int32_t>(v[i]) > limit)
+            flags |= 1u << (2 * i);
+        if (static_cast<int32_t>(v[i] ^ 0x80000000u) > limit)
+            flags |= 2u << (2 * i);
+    }
+    return ((clip << 6) | flags) & 0xFFFFFFu;
+}
+
+// [legendia] Flags of a macro-mode FMAC result (VU0), as VU1's updateFmacFlags: per lane in dest (x = 8 ... w = 1) the
+// MAC register gets Z (bits 0-3) and S (bits 4-7); status bits 0/1 = any Z/S, and the same bits are OR-ed into the
+// sticky bits 6/7. Results are already normalized (denormals flushed to +-0), so zero means +-0. U/O are not tracked.
+template <typename Ctx>
+inline void ps2_vu0_fmac_flags(Ctx *ctx, __m128 res, uint32_t dest)
+{
+    if (dest == 0u)
+        return;
+    const __m128i bits = _mm_castps_si128(res);
+    const uint32_t signLanes = static_cast<uint32_t>(_mm_movemask_ps(res));
+    const uint32_t zeroLanes = static_cast<uint32_t>(_mm_movemask_ps(
+        _mm_castsi128_ps(_mm_cmpeq_epi32(_mm_and_si128(bits, _mm_set1_epi32(0x7FFFFFFF)), _mm_setzero_si128()))));
+    // movemask: bit 0 = x; VU lane order: x = bit 3.
+    static constexpr uint8_t kRev[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+    const uint32_t z = kRev[zeroLanes & 15u] & dest;
+    const uint32_t s = kRev[signLanes & 15u] & dest;
+    ctx->vu0_mac_flags = z | (s << 4);
+    const uint32_t status = (z ? 1u : 0u) | (s ? 2u : 0u);
+    ctx->vu0_status = static_cast<uint16_t>((ctx->vu0_status & ~0xFu) | status | (status << 6));
 }
 
 // PS2 VU (Vector Unit) operations
 #define PS2_VADD(a, b) ps2_vadd((__m128)(a), (__m128)(b))
 #define PS2_VSUB(a, b) ps2_vsub((__m128)(a), (__m128)(b))
 #define PS2_VMUL(a, b) ps2_vmul((__m128)(a), (__m128)(b))
-#define PS2_VDIV(a, b) _mm_div_ps((__m128)(a), (__m128)(b))
-#define PS2_VMULQ(a, q) _mm_mul_ps((__m128)(a), _mm_set1_ps(q))
+#define PS2_VMADD(acc, a, b) ps2_vmadd((__m128)(acc), (__m128)(a), (__m128)(b))
+#define PS2_VMSUB(acc, a, b) ps2_vmsub((__m128)(acc), (__m128)(a), (__m128)(b))
+// [legendia] With the lanes the instruction writes (R: bit i = lane i), see ps2_vadd_l.
+#define PS2_VADD_L(R, a, b) ps2_vadd_l<(R)>((__m128)(a), (__m128)(b))
+#define PS2_VSUB_L(R, a, b) ps2_vsub_l<(R)>((__m128)(a), (__m128)(b))
+#define PS2_VMUL_L(R, a, b) ps2_vmul_l<(R)>((__m128)(a), (__m128)(b))
+#define PS2_VMADD_L(R, acc, a, b) ps2_vmadd_l<false, (R)>((__m128)(acc), (__m128)(a), (__m128)(b))
+#define PS2_VMSUB_L(R, acc, a, b) ps2_vmadd_l<true, (R)>((__m128)(acc), (__m128)(a), (__m128)(b))
+#define PS2_VMAX(a, b) ps2_vmax((__m128)(a), (__m128)(b))
+#define PS2_VMIN(a, b) ps2_vmin((__m128)(a), (__m128)(b))
 #define PS2_VBLEND(a, b, mask) PS2_BLENDV_PS((__m128)(a), (__m128)(b), (__m128)(mask))
 
 // Memory access helpers - Hybrid Fast/Slow Path
@@ -552,103 +704,160 @@ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
 #define FAST_WRITE64(addr, val) Ps2FastWrite64(rdram, (uint32_t)(addr), (uint64_t)(val))
 #define FAST_WRITE128(addr, val) Ps2FastWrite128(rdram, (uint32_t)(addr), (val))
 
-#define READ8(addr) ([&]() -> uint8_t {                       \
-    uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load8(rdram, ctx, _addr)                   \
-        : FAST_READ8(_addr); }())
+// [legendia] Guest memory from generated code: inline functions instead of the lambdas these macros were (READ was
+// `[&]() { ... }()`). The compiler kept hundreds of those lambdas out of line, so every guest load was a call, and the
+// by-reference capture took the address of everything the address expression used, the registers held in locals
+// (gpr_localizer.cpp) included, which then could not stay in host registers.
+// The _AT forms take the instruction's pc: it is stored to ctx only on the slow path (the runtime's Load/Store, which
+// read it for exceptions and the INTC spin detector) and for the store trace, so the generated code need not store
+// the pc before every load and store. RAM, then the scratchpad, are inline; everything else is a call.
+extern bool g_ps2WatchEnabled; // PS2X_WATCH (ps2_runtime.cpp)
+void ps2WatchWrite(uint32_t addr, uint32_t size, uint64_t lo, uint64_t hi, const char *op, uint32_t pc,
+                   const R5900Context *ctx);
 
-#define READ16(addr) ([&]() -> uint16_t {                     \
-    uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load16(rdram, ctx, _addr)                  \
-        : FAST_READ16(_addr); }())
+#if defined(_MSC_VER)
+#define PS2_MEM_INLINE __forceinline
+#define PS2_MEM_NOINLINE __declspec(noinline)
+#else
+#define PS2_MEM_INLINE inline __attribute__((always_inline))
+#define PS2_MEM_NOINLINE __attribute__((noinline))
+#endif
 
-#define READ32(addr) ([&]() -> uint32_t {                     \
-    uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load32(rdram, ctx, _addr)                  \
-        : FAST_READ32(_addr); }())
+#define PS2_DEFINE_READ_AT(BITS, TYPE, LOAD, FAST)                                                                   \
+    struct Ps2ReadSlow##BITS##Result                                                                                 \
+    {                                                                                                                \
+        TYPE v;                                                                                                      \
+        uint64_t blockCycles;                                                                                        \
+    };                                                                                                               \
+    PS2_MEM_NOINLINE inline Ps2ReadSlow##BITS##Result ps2ReadSlow##BITS(uint8_t *rdram, R5900Context *ctx,           \
+                                                                       PS2Runtime *runtime, uint32_t pc,             \
+                                                                       uint32_t addr, uint64_t blockCycles)          \
+    {                                                                                                                \
+        ctx->pc = pc;                                                                                                \
+        runtime->m_eeBlockCycles = blockCycles;                                                                      \
+        const TYPE v = runtime->LOAD(rdram, ctx, addr);                                                              \
+        return {v, runtime->m_eeBlockCycles};                                                                        \
+    }                                                                                                                \
+    /* bc: the block cycles not yet charged (the generated function's local copy, gpr_localizer.cpp, or the          \
+       runtime's own member): the runtime path sees and updates them (e.g. Load32's INTC_STAT spin detection). */    \
+    PS2_MEM_INLINE TYPE ps2Read##BITS##At(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t pc,       \
+                                          uint32_t addr, uint64_t &bc)                                               \
+    {                                                                                                                \
+        /* Plain RAM below 32 MB (never special, never across the end): one compare. */                              \
+        if (addr <= PS2_RAM_SIZE - sizeof(TYPE))                                                                     \
+        {                                                                                                            \
+            TYPE v;                                                                                                  \
+            std::memcpy(&v, rdram + addr, sizeof(v));                                                                \
+            return v;                                                                                                \
+        }                                                                                                            \
+        /* [legendia] The scratchpad next (~14 million accesses per second in the crowd, after RAM the most common): it \
+           went through isSpecialAddress's range checks first. Same test and result, only earlier. */                \
+        if (PS2Runtime::isScratchpadFast(addr, BITS / 8u))                                                           \
+        {                                                                                                            \
+            TYPE v;                                                                                                  \
+            std::memcpy(&v, runtime->scratchpadAt(addr), sizeof(v));                                                 \
+            return v;                                                                                                \
+        }                                                                                                            \
+        if (!PS2Runtime::isSpecialAddress(addr))                                                                     \
+            return FAST(rdram, addr);                                                                                \
+        const Ps2ReadSlow##BITS##Result r = ps2ReadSlow##BITS(rdram, ctx, runtime, pc, addr, bc);                    \
+        bc = r.blockCycles;                                                                                          \
+        return r.v;                                                                                                  \
+    }
+PS2_DEFINE_READ_AT(8, uint8_t, Load8, Ps2FastRead8)
+PS2_DEFINE_READ_AT(16, uint16_t, Load16, Ps2FastRead16)
+PS2_DEFINE_READ_AT(32, uint32_t, Load32, Ps2FastRead32)
+PS2_DEFINE_READ_AT(64, uint64_t, Load64, Ps2FastRead64)
+PS2_DEFINE_READ_AT(128, __m128i, Load128, Ps2FastRead128)
+#undef PS2_DEFINE_READ_AT
 
-#define READ64(addr) ([&]() -> uint64_t {                     \
-    uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load64(rdram, ctx, _addr)                  \
-        : FAST_READ64(_addr); }())
+// The store trace's values as two 64-bit halves.
+PS2_MEM_INLINE uint64_t ps2TraceLo(uint64_t v) { return v; }
+PS2_MEM_INLINE uint64_t ps2TraceHi(uint64_t) { return 0u; }
+PS2_MEM_INLINE uint64_t ps2TraceLo(__m128i v) { return static_cast<uint64_t>(PS2_EXTRACT_EPI64_0(v)); }
+PS2_MEM_INLINE uint64_t ps2TraceHi(__m128i v) { return static_cast<uint64_t>(PS2_EXTRACT_EPI64_1(v)); }
 
-#define READ128(addr) ([&]() -> __m128i {                     \
-    uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load128(rdram, ctx, _addr)                 \
-        : FAST_READ128(_addr); }())
+// DRAIN: a 32-bit scratchpad store runs the completed DMAC handlers when any wait (as Store32 does).
+#define PS2_DEFINE_WRITE_AT(BITS, TYPE, STORE, FAST, DRAIN)                                                          \
+    PS2_MEM_NOINLINE inline uint64_t ps2WriteSlow##BITS(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime,      \
+                                                        uint32_t pc, uint32_t addr, TYPE value, uint64_t blockCycles) \
+    {                                                                                                                \
+        ctx->pc = pc;                                                                                                \
+        runtime->m_eeBlockCycles = blockCycles;                                                                      \
+        runtime->STORE(rdram, ctx, addr, value);                                                                     \
+        return runtime->m_eeBlockCycles;                                                                             \
+    }                                                                                                                \
+    PS2_MEM_INLINE void ps2Write##BITS##At(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t pc,      \
+                                           uint32_t addr, TYPE value, uint64_t &bc)                                  \
+    {                                                                                                                \
+        /* Plain RAM below 32 MB: one compare. */                                                                    \
+        if (addr <= PS2_RAM_SIZE - sizeof(TYPE))                                                                     \
+        {                                                                                                            \
+            if (g_ps2WatchEnabled)                                                                                   \
+                ps2WatchWrite(addr, BITS / 8u, ps2TraceLo(value), ps2TraceHi(value), "WRITE" #BITS, pc, ctx);        \
+            std::memcpy(rdram + addr, &value, sizeof(value));                                                        \
+            return;                                                                                                  \
+        }                                                                                                            \
+        /* [legendia] The scratchpad before isSpecialAddress (see the read above). */                                \
+        if (PS2Runtime::isScratchpadFast(addr, BITS / 8u))                                                           \
+        {                                                                                                            \
+            if (g_ps2WatchEnabled)                                                                                   \
+                ps2WatchWrite(addr, BITS / 8u, ps2TraceLo(value), ps2TraceHi(value), "WRITE" #BITS, pc, ctx);        \
+            std::memcpy(runtime->scratchpadAt(addr), &value, sizeof(value));                                         \
+            if (DRAIN)                                                                                               \
+                bc = runtime->drainCompletedDmacIfPendingCycles(rdram, bc);                                          \
+            return;                                                                                                  \
+        }                                                                                                            \
+        if (!PS2Runtime::isSpecialAddress(addr))                                                                     \
+        {                                                                                                            \
+            if (g_ps2WatchEnabled)                                                                                   \
+                ps2WatchWrite(addr, BITS / 8u, ps2TraceLo(value), ps2TraceHi(value), "WRITE" #BITS, pc, ctx);        \
+            FAST(rdram, addr, value);                                                                                \
+            return;                                                                                                  \
+        }                                                                                                            \
+        bc = ps2WriteSlow##BITS(rdram, ctx, runtime, pc, addr, value, bc);                                           \
+    }
+PS2_DEFINE_WRITE_AT(8, uint8_t, Store8, Ps2FastWrite8, false)
+PS2_DEFINE_WRITE_AT(16, uint16_t, Store16, Ps2FastWrite16, false)
+PS2_DEFINE_WRITE_AT(32, uint32_t, Store32, Ps2FastWrite32, true)
+PS2_DEFINE_WRITE_AT(64, uint64_t, Store64, Ps2FastWrite64, false)
+PS2_DEFINE_WRITE_AT(128, __m128i, Store128, Ps2FastWrite128, false)
+#undef PS2_DEFINE_WRITE_AT
 
-#define WRITE8(addr, val)                                                            \
-    do                                                                               \
-    {                                                                                \
-        uint32_t _addr = (addr);                                                     \
-        if (PS2Runtime::isSpecialAddress(_addr))                                     \
-            runtime->Store8(rdram, ctx, _addr, (val));                               \
-        else                                                                         \
-        {                                                                            \
-            ps2TraceGuestWrite(rdram, _addr, 1u, (uint8_t)(val), 0u, "WRITE8", ctx); \
-            FAST_WRITE8(_addr, (val));                                               \
-        }                                                                            \
-    } while (0)
+// The trace of a store to a constant address (instruction_translator's fast write), with the instruction's pc.
+PS2_MEM_INLINE void ps2TraceGuestWriteAt(uint32_t pc, uint8_t *, uint32_t addr, uint32_t size, uint64_t lo, uint64_t hi,
+                                         const char *op, const R5900Context *ctx)
+{
+    if (g_ps2WatchEnabled)
+        ps2WatchWrite(addr, size, lo, hi, op, pc, ctx);
+}
 
-#define WRITE16(addr, val)                                                             \
-    do                                                                                 \
-    {                                                                                  \
-        uint32_t _addr = (addr);                                                       \
-        if (PS2Runtime::isSpecialAddress(_addr))                                       \
-            runtime->Store16(rdram, ctx, _addr, (val));                                \
-        else                                                                           \
-        {                                                                              \
-            ps2TraceGuestWrite(rdram, _addr, 2u, (uint16_t)(val), 0u, "WRITE16", ctx); \
-            FAST_WRITE16(_addr, (val));                                                \
-        }                                                                              \
-    } while (0)
-
-#define WRITE32(addr, val)                                                             \
-    do                                                                                 \
-    {                                                                                  \
-        uint32_t _addr = (addr);                                                       \
-        if (PS2Runtime::isSpecialAddress(_addr))                                       \
-            runtime->Store32(rdram, ctx, _addr, (val));                                \
-        else                                                                           \
-        {                                                                              \
-            ps2TraceGuestWrite(rdram, _addr, 4u, (uint32_t)(val), 0u, "WRITE32", ctx); \
-            FAST_WRITE32(_addr, (val));                                                \
-        }                                                                              \
-    } while (0)
-
-#define WRITE64(addr, val)                                                             \
-    do                                                                                 \
-    {                                                                                  \
-        uint32_t _addr = (addr);                                                       \
-        if (PS2Runtime::isSpecialAddress(_addr))                                       \
-            runtime->Store64(rdram, ctx, _addr, (val));                                \
-        else                                                                           \
-        {                                                                              \
-            ps2TraceGuestWrite(rdram, _addr, 8u, (uint64_t)(val), 0u, "WRITE64", ctx); \
-            FAST_WRITE64(_addr, (val));                                                \
-        }                                                                              \
-    } while (0)
-
-#define WRITE128(addr, val)                                                          \
-    do                                                                               \
-    {                                                                                \
-        uint32_t _addr = (addr);                                                     \
-        __m128i _value = (val);                                                      \
-        if (PS2Runtime::isSpecialAddress(_addr))                                     \
-            runtime->Store128(rdram, ctx, _addr, _value);                            \
-        else                                                                         \
-        {                                                                            \
-            const uint64_t _lo = static_cast<uint64_t>(PS2_EXTRACT_EPI64_0(_value)); \
-            const uint64_t _hi = static_cast<uint64_t>(PS2_EXTRACT_EPI64_1(_value)); \
-            ps2TraceGuestWrite(rdram, _addr, 16u, _lo, _hi, "WRITE128", ctx);        \
-            FAST_WRITE128(_addr, _value);                                            \
-        }                                                                            \
-    } while (0)
+// [legendia] The block cycles the memory paths pass to the runtime: the runtime's own member, or the generated
+// function's local copy where gpr_localizer.cpp keeps one (it redefines PS2L_BC around that function).
+#ifndef PS2L_BC
+#define PS2L_BC (runtime->m_eeBlockCycles)
+#endif
+#define READ8_AT(pc, addr) ps2Read8At(rdram, ctx, runtime, (pc), static_cast<uint32_t>(addr), PS2L_BC)
+#define READ16_AT(pc, addr) ps2Read16At(rdram, ctx, runtime, (pc), static_cast<uint32_t>(addr), PS2L_BC)
+#define READ32_AT(pc, addr) ps2Read32At(rdram, ctx, runtime, (pc), static_cast<uint32_t>(addr), PS2L_BC)
+#define READ64_AT(pc, addr) ps2Read64At(rdram, ctx, runtime, (pc), static_cast<uint32_t>(addr), PS2L_BC)
+#define READ128_AT(pc, addr) ps2Read128At(rdram, ctx, runtime, (pc), static_cast<uint32_t>(addr), PS2L_BC)
+#define WRITE8_AT(pc, addr, val) ps2Write8At(rdram, ctx, runtime, (pc), static_cast<uint32_t>(addr), static_cast<uint8_t>(val), PS2L_BC)
+#define WRITE16_AT(pc, addr, val) ps2Write16At(rdram, ctx, runtime, (pc), static_cast<uint32_t>(addr), static_cast<uint16_t>(val), PS2L_BC)
+#define WRITE32_AT(pc, addr, val) ps2Write32At(rdram, ctx, runtime, (pc), static_cast<uint32_t>(addr), static_cast<uint32_t>(val), PS2L_BC)
+#define WRITE64_AT(pc, addr, val) ps2Write64At(rdram, ctx, runtime, (pc), static_cast<uint32_t>(addr), static_cast<uint64_t>(val), PS2L_BC)
+#define WRITE128_AT(pc, addr, val) ps2Write128At(rdram, ctx, runtime, (pc), static_cast<uint32_t>(addr), (val), PS2L_BC)
+// Without a known pc (code outside the generated functions, delay slots): the pc already in ctx.
+#define READ8(addr) READ8_AT(ctx->pc, addr)
+#define READ16(addr) READ16_AT(ctx->pc, addr)
+#define READ32(addr) READ32_AT(ctx->pc, addr)
+#define READ64(addr) READ64_AT(ctx->pc, addr)
+#define READ128(addr) READ128_AT(ctx->pc, addr)
+#define WRITE8(addr, val) WRITE8_AT(ctx->pc, addr, val)
+#define WRITE16(addr, val) WRITE16_AT(ctx->pc, addr, val)
+#define WRITE32(addr, val) WRITE32_AT(ctx->pc, addr, val)
+#define WRITE64(addr, val) WRITE64_AT(ctx->pc, addr, val)
+#define WRITE128(addr, val) WRITE128_AT(ctx->pc, addr, val)
 
 // Packed Compare Greater Than (PCGT)
 #define PS2_PCGTW(a, b) _mm_cmpgt_epi32((__m128i)(a), (__m128i)(b))
@@ -893,6 +1102,244 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
     ctx->hi1 = (ctx->hi1 & 0xFFFFFFFF00000000ull) | words[3];
 }
 
+// [legendia] MMI multiply family (PMULTH/PMADDH/PMSUBH/PHMADH/PHMSBH, PMULTW/PMADDW/PMSUBW, PMULTUW/PMADDUW).
+// LO and HI are 128-bit: LO.UL[0..1] = lo, LO.UL[2..3] = lo1 (HI likewise with hi/hi1). Each instruction works on
+// independent 32-bit fields (halfword forms) or two independent 64-bit lanes (word forms, fields 0 and 2); the
+// previous translation summed all lanes into one value. Semantics, including the undocumented fields and the
+// hardware's rounding quirk in PMADDW/PMSUBW, follow the PCSX2 interpreter (pcsx2/MMI.cpp), the reference that has
+// been tested against the console.
+template <typename Ctx>
+inline void ps2_mmi_get(const Ctx *ctx, uint32_t lo[4], uint32_t hi[4])
+{
+    lo[0] = static_cast<uint32_t>(ctx->lo); lo[1] = static_cast<uint32_t>(ctx->lo >> 32);
+    lo[2] = static_cast<uint32_t>(ctx->lo1); lo[3] = static_cast<uint32_t>(ctx->lo1 >> 32);
+    hi[0] = static_cast<uint32_t>(ctx->hi); hi[1] = static_cast<uint32_t>(ctx->hi >> 32);
+    hi[2] = static_cast<uint32_t>(ctx->hi1); hi[3] = static_cast<uint32_t>(ctx->hi1 >> 32);
+}
+template <typename Ctx>
+inline void ps2_mmi_set(Ctx *ctx, const uint32_t lo[4], const uint32_t hi[4])
+{
+    ctx->lo = lo[0] | (static_cast<uint64_t>(lo[1]) << 32);
+    ctx->lo1 = lo[2] | (static_cast<uint64_t>(lo[3]) << 32);
+    ctx->hi = hi[0] | (static_cast<uint64_t>(hi[1]) << 32);
+    ctx->hi1 = hi[2] | (static_cast<uint64_t>(hi[3]) << 32);
+}
+inline void ps2_mmi_halves(__m128i v, int16_t h[8]) { _mm_storeu_si128(reinterpret_cast<__m128i *>(h), v); }
+inline void ps2_mmi_words(__m128i v, uint32_t w[4]) { _mm_storeu_si128(reinterpret_cast<__m128i *>(w), v); }
+template <typename Ctx>
+inline void ps2_mmi_rd_lohi(Ctx *ctx, int rd, const uint32_t lo[4], const uint32_t hi[4])
+{
+    if (rd != 0)
+        ctx->r[rd] = _mm_setr_epi32(static_cast<int>(lo[0]), static_cast<int>(hi[0]), static_cast<int>(lo[2]), static_cast<int>(hi[2]));
+}
+inline uint32_t ps2_mmi_prod(int16_t a, int16_t b) { return static_cast<uint32_t>(static_cast<int32_t>(a) * static_cast<int32_t>(b)); }
+
+// Mode 0 = PMULTH, 1 = PMADDH, 2 = PMSUBH: field k (LO.UL[0,1], HI.UL[0,1], LO.UL[2,3], HI.UL[2,3]) = rs.h[k]*rt.h[k].
+template <int Mode, typename Ctx>
+inline void ps2_mmi_pmulth_family(Ctx *ctx, int rd, int rs, int rt)
+{
+    int16_t a[8], b[8];
+    ps2_mmi_halves(ctx->r[rs], a);
+    ps2_mmi_halves(ctx->r[rt], b);
+    uint32_t lo[4], hi[4];
+    ps2_mmi_get(ctx, lo, hi);
+    uint32_t *const field[8] = {&lo[0], &lo[1], &hi[0], &hi[1], &lo[2], &lo[3], &hi[2], &hi[3]};
+    for (int k = 0; k < 8; ++k)
+    {
+        const uint32_t p = ps2_mmi_prod(a[k], b[k]);
+        *field[k] = Mode == 0 ? p : Mode == 1 ? *field[k] + p : *field[k] - p;
+    }
+    ps2_mmi_set(ctx, lo, hi);
+    ps2_mmi_rd_lohi(ctx, rd, lo, hi);
+}
+
+// Sub = false: PHMADH, true: PHMSBH. Word field dd (0/2 of LO, 0/2 of HI) = rs.h[n+1]*rt.h[n+1] +- rs.h[n]*rt.h[n];
+// field dd+1 = the first product (PHMSBH: its complement, undocumented hardware behaviour).
+template <bool Sub, typename Ctx>
+inline void ps2_mmi_phmadh_family(Ctx *ctx, int rd, int rs, int rt)
+{
+    int16_t a[8], b[8];
+    ps2_mmi_halves(ctx->r[rs], a);
+    ps2_mmi_halves(ctx->r[rt], b);
+    uint32_t lo[4], hi[4];
+    ps2_mmi_get(ctx, lo, hi);
+    uint32_t *const dst[4] = {lo, hi, lo + 2, hi + 2};
+    for (int i = 0; i < 4; ++i)
+    {
+        const int n = i * 2;
+        const uint32_t first = ps2_mmi_prod(a[n + 1], b[n + 1]);
+        const uint32_t second = ps2_mmi_prod(a[n], b[n]);
+        dst[i][0] = Sub ? first - second : first + second;
+        dst[i][1] = Sub ? ~first : first;
+    }
+    ps2_mmi_set(ctx, lo, hi);
+    ps2_mmi_rd_lohi(ctx, rd, lo, hi);
+}
+
+// Word forms on lane dd (0, 1) from source word ss (0, 2).
+inline int64_t ps2_mmi_div_quirk(int64_t v) { return static_cast<int32_t>(v / 4294967295ll); } // the hardware's >> 32, off by one
+template <typename Ctx>
+inline void ps2_mmi_pmaddw(Ctx *ctx, int rd, int rs, int rt)
+{
+    uint32_t s[4], t[4], lo[4], hi[4];
+    ps2_mmi_words(ctx->r[rs], s);
+    ps2_mmi_words(ctx->r[rt], t);
+    ps2_mmi_get(ctx, lo, hi);
+    uint64_t loLane[2], hiLane[2];
+    for (int dd = 0; dd < 2; ++dd)
+    {
+        const int ss = dd * 2;
+        const int64_t temp = static_cast<int64_t>(static_cast<int32_t>(s[ss])) * static_cast<int32_t>(t[ss]);
+        int64_t temp2 = temp + static_cast<int64_t>(static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(hi[ss]))) << 32);
+        if (ss == 0 && ((t[0] & 0x7FFFFFFFu) == 0u || (t[0] & 0x7FFFFFFFu) == 0x7FFFFFFFu) && s[0] != t[0])
+            temp2 += 0x70000000;
+        temp2 = ps2_mmi_div_quirk(temp2);
+        loLane[dd] = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(temp) + lo[ss])));
+        hiLane[dd] = static_cast<uint64_t>(temp2);
+    }
+    ctx->lo = loLane[0]; ctx->lo1 = loLane[1]; ctx->hi = hiLane[0]; ctx->hi1 = hiLane[1];
+    if (rd != 0)
+        ctx->r[rd] = _mm_setr_epi32(static_cast<int>(ctx->lo), static_cast<int>(ctx->hi), static_cast<int>(ctx->lo1), static_cast<int>(ctx->hi1));
+}
+template <typename Ctx>
+inline void ps2_mmi_pmsubw(Ctx *ctx, int rd, int rs, int rt)
+{
+    uint32_t s[4], t[4], lo[4], hi[4];
+    ps2_mmi_words(ctx->r[rs], s);
+    ps2_mmi_words(ctx->r[rt], t);
+    ps2_mmi_get(ctx, lo, hi);
+    uint64_t loLane[2], hiLane[2];
+    for (int dd = 0; dd < 2; ++dd)
+    {
+        const int ss = dd * 2;
+        const int64_t temp = static_cast<int64_t>(static_cast<int32_t>(s[ss])) * static_cast<int32_t>(t[ss]);
+        int64_t temp2 = static_cast<int64_t>(static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(hi[ss]))) << 32) - temp;
+        temp2 = ps2_mmi_div_quirk(temp2);
+        loLane[dd] = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(lo[ss] - static_cast<uint32_t>(temp))));
+        hiLane[dd] = static_cast<uint64_t>(temp2);
+    }
+    ctx->lo = loLane[0]; ctx->lo1 = loLane[1]; ctx->hi = hiLane[0]; ctx->hi1 = hiLane[1];
+    if (rd != 0)
+        ctx->r[rd] = _mm_setr_epi32(static_cast<int>(ctx->lo), static_cast<int>(ctx->hi), static_cast<int>(ctx->lo1), static_cast<int>(ctx->hi1));
+}
+// Unsigned = false: PMULTW, true: PMULTUW. LO/HI lane = sign-extended low/high word of the product; rd lane = product.
+template <bool Unsigned, typename Ctx>
+inline void ps2_mmi_pmultw_family(Ctx *ctx, int rd, int rs, int rt)
+{
+    uint32_t s[4], t[4];
+    ps2_mmi_words(ctx->r[rs], s);
+    ps2_mmi_words(ctx->r[rt], t);
+    uint64_t prod[2];
+    for (int dd = 0; dd < 2; ++dd)
+    {
+        const int ss = dd * 2;
+        prod[dd] = Unsigned ? static_cast<uint64_t>(s[ss]) * t[ss]
+                            : static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(s[ss])) * static_cast<int32_t>(t[ss]));
+    }
+    ctx->lo = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(prod[0])));
+    ctx->hi = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(prod[0] >> 32)));
+    ctx->lo1 = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(prod[1])));
+    ctx->hi1 = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(prod[1] >> 32)));
+    if (rd != 0)
+        ctx->r[rd] = _mm_set_epi64x(static_cast<long long>(prod[1]), static_cast<long long>(prod[0]));
+}
+template <typename Ctx>
+inline void ps2_mmi_pmadduw(Ctx *ctx, int rd, int rs, int rt)
+{
+    uint32_t s[4], t[4], lo[4], hi[4];
+    ps2_mmi_words(ctx->r[rs], s);
+    ps2_mmi_words(ctx->r[rt], t);
+    ps2_mmi_get(ctx, lo, hi);
+    uint64_t acc[2];
+    for (int dd = 0; dd < 2; ++dd)
+    {
+        const int ss = dd * 2;
+        acc[dd] = (static_cast<uint64_t>(lo[ss]) | (static_cast<uint64_t>(hi[ss]) << 32)) + static_cast<uint64_t>(s[ss]) * t[ss];
+    }
+    ctx->lo = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(acc[0])));
+    ctx->hi = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(acc[0] >> 32)));
+    ctx->lo1 = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(acc[1])));
+    ctx->hi1 = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(acc[1] >> 32)));
+    if (rd != 0)
+        ctx->r[rd] = _mm_set_epi64x(static_cast<long long>(acc[1]), static_cast<long long>(acc[0]));
+}
+
+// [legendia] MMI divides (PCSX2 pcsx2/MMI.cpp semantics). They write only LO/HI, never rd. PDIVW/PDIVUW divide words 0
+// and 2 into the two 64-bit lanes (sign-extended quotient in LO, remainder in HI); PDIVBW divides all four words of
+// rs by halfword 0 of rt into the 32-bit fields of LO and HI. 0x80000000 / -1 gives 0x80000000 remainder 0; a zero
+// divisor gives LO = (rs < 0) ? 1 : -1 (PDIVUW: -1) and HI = rs.
+template <bool Unsigned, typename Ctx>
+inline void ps2_mmi_pdivw_family(Ctx *ctx, int rs, int rt)
+{
+    uint32_t s[4], t[4];
+    ps2_mmi_words(ctx->r[rs], s);
+    ps2_mmi_words(ctx->r[rt], t);
+    int64_t lo[2], hi[2];
+    for (int dd = 0; dd < 2; ++dd)
+    {
+        const int ss = dd * 2;
+        const int32_t a = static_cast<int32_t>(s[ss]), b = static_cast<int32_t>(t[ss]);
+        if (Unsigned)
+        {
+            if (t[ss] != 0u)
+            {
+                lo[dd] = static_cast<int32_t>(s[ss] / t[ss]);
+                hi[dd] = static_cast<int32_t>(s[ss] % t[ss]);
+            }
+            else
+            {
+                lo[dd] = -1;
+                hi[dd] = a;
+            }
+        }
+        else if (s[ss] == 0x80000000u && t[ss] == 0xFFFFFFFFu)
+        {
+            lo[dd] = static_cast<int32_t>(0x80000000u);
+            hi[dd] = 0;
+        }
+        else if (b != 0)
+        {
+            lo[dd] = a / b;
+            hi[dd] = a % b;
+        }
+        else
+        {
+            lo[dd] = a < 0 ? 1 : -1;
+            hi[dd] = a;
+        }
+    }
+    ctx->lo = static_cast<uint64_t>(lo[0]); ctx->lo1 = static_cast<uint64_t>(lo[1]);
+    ctx->hi = static_cast<uint64_t>(hi[0]); ctx->hi1 = static_cast<uint64_t>(hi[1]);
+}
+template <typename Ctx>
+inline void ps2_mmi_pdivbw(Ctx *ctx, int rs, int rt)
+{
+    uint32_t s[4], t[4], lo[4], hi[4];
+    ps2_mmi_words(ctx->r[rs], s);
+    ps2_mmi_words(ctx->r[rt], t);
+    const int32_t d = static_cast<int16_t>(t[0] & 0xFFFFu);
+    for (int n = 0; n < 4; ++n)
+    {
+        const int32_t a = static_cast<int32_t>(s[n]);
+        if (s[n] == 0x80000000u && (t[0] & 0xFFFFu) == 0xFFFFu)
+        {
+            lo[n] = 0x80000000u;
+            hi[n] = 0u;
+        }
+        else if (d != 0)
+        {
+            lo[n] = static_cast<uint32_t>(a / d);
+            hi[n] = static_cast<uint32_t>(a % d);
+        }
+        else
+        {
+            lo[n] = static_cast<uint32_t>(a < 0 ? 1 : -1);
+            hi[n] = static_cast<uint32_t>(a);
+        }
+    }
+    ps2_mmi_set(ctx, lo, hi);
+}
+
 #define PS2_PMFHL_LW(ctx) ps2_pmfhl(ctx, 0)
 #define PS2_PMFHL_UW(ctx) ps2_pmfhl(ctx, 1)
 #define PS2_PMFHL_SLW(ctx) ps2_pmfhl(ctx, 2)
@@ -907,10 +1354,22 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
 #define FPU_MUL_S(a, b) ps2_fmul((float)(a), (float)(b))
 #define FPU_DIV_S(a, b) ps2_fdiv((float)(a), (float)(b))
 #define FPU_RSQRT_S(a, b) ps2_frsqrt((float)(a), (float)(b))
+// [legendia] MAX.S / MIN.S compare the raw words as sign-magnitude integers (-0 < +0, exponent 255 is a number,
+// exponent 0 words are not flushed) and return one operand unchanged (ps2autotests tests/cpu/ee_fpu/arithmetic).
+inline int64_t ps2_fminmax_key(float x)
+{
+    const uint32_t b = std::bit_cast<uint32_t>(x);
+    return (b & 0x80000000u) ? -static_cast<int64_t>(b & 0x7FFFFFFFu) - 1 : static_cast<int64_t>(b);
+}
+#define FPU_MAX_S(a, b) (ps2_fminmax_key((float)(a)) >= ps2_fminmax_key((float)(b)) ? (float)(a) : (float)(b))
+#define FPU_MIN_S(a, b) (ps2_fminmax_key((float)(a)) <= ps2_fminmax_key((float)(b)) ? (float)(a) : (float)(b))
+#define FPU_MADD_S(acc, a, b) ps2_fmadd((float)(acc), (float)(a), (float)(b))
+#define FPU_MSUB_S(acc, a, b) ps2_fmsub((float)(acc), (float)(a), (float)(b))
 #define FPU_SQRT_S(a) ps2_fsqrt((float)(a))
-#define FPU_ABS_S(a) fabsf((float)(a))
+// [legendia] ABS.S/NEG.S only clear or flip the sign bit, also for exponent-255 values (host NaN patterns).
+#define FPU_ABS_S(a) std::bit_cast<float>(std::bit_cast<uint32_t>((float)(a)) & 0x7FFFFFFFu)
 #define FPU_MOV_S(a) ((float)(a))
-#define FPU_NEG_S(a) (-(float)(a))
+#define FPU_NEG_S(a) std::bit_cast<float>(std::bit_cast<uint32_t>((float)(a)) ^ 0x80000000u)
 #define FPU_ROUND_L_S(a) ((int64_t)roundf((float)(a)))
 #define FPU_TRUNC_L_S(a) ((int64_t)(float)(a))
 #define FPU_CEIL_L_S(a) ((int64_t)ceilf((float)(a)))
@@ -921,24 +1380,41 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
 #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
 #define FPU_CVT_S_W(a) ((float)(int32_t)(a))
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
-#define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
+// [legendia] EE CVT.W.S always truncates toward zero (FCR31 rounding mode is ignored) and saturates. The PS2 has
+// no NaN: an exponent-255 value is just a large number and saturates by its sign.
+static inline int32_t ps2FpuCvtWS(float v)
+{
+    const uint32_t bits = std::bit_cast<uint32_t>(v);
+    if ((bits & PS2_FLOAT_EXP_MASK) == PS2_FLOAT_EXP_MASK)
+        return (bits & PS2_FLOAT_SIGN_MASK) ? static_cast<int32_t>(0x80000000u) : 0x7FFFFFFF;
+    if (v >= 2147483648.0f) return 0x7FFFFFFF;
+    if (v <= -2147483648.0f) return static_cast<int32_t>(0x80000000u);
+    return static_cast<int32_t>(v);
+}
+// [legendia] C.cond.S on the EE compares PS2 values: an exponent-0 value is zero, an exponent-255 value is a number
+// beyond FLT_MAX, and nothing is unordered (there is no NaN). Host comparisons are right only for normal values.
+inline double ps2_fcmp_value(float x)
+{
+    return ps2_fspecial(x) ? ps2_to_double(x) : static_cast<double>(x);
+}
+#define FPU_CVT_W_S(a) ps2FpuCvtWS((float)(a))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
 #define FPU_C_F_S(a, b) (0)
-#define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_EQ_S(a, b) ((float)(a) == (float)(b))
-#define FPU_C_UEQ_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLT_S(a, b) ((float)(a) < (float)(b))
-#define FPU_C_ULT_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLE_S(a, b) ((float)(a) <= (float)(b))
-#define FPU_C_ULE_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+#define FPU_C_UN_S(a, b) (0)
+#define FPU_C_EQ_S(a, b) (ps2_fcmp_value((float)(a)) == ps2_fcmp_value((float)(b)))
+#define FPU_C_UEQ_S(a, b) FPU_C_EQ_S(a, b)
+#define FPU_C_OLT_S(a, b) (ps2_fcmp_value((float)(a)) < ps2_fcmp_value((float)(b)))
+#define FPU_C_ULT_S(a, b) FPU_C_OLT_S(a, b)
+#define FPU_C_OLE_S(a, b) (ps2_fcmp_value((float)(a)) <= ps2_fcmp_value((float)(b)))
+#define FPU_C_ULE_S(a, b) FPU_C_OLE_S(a, b)
 #define FPU_C_SF_S(a, b) (0)
-#define FPU_C_NGLE_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_SEQ_S(a, b) ((float)(a) == (float)(b))
-#define FPU_C_NGL_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_LT_S(a, b) ((float)(a) < (float)(b))
-#define FPU_C_NGE_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_LE_S(a, b) ((float)(a) <= (float)(b))
-#define FPU_C_NGT_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+#define FPU_C_NGLE_S(a, b) (0)
+#define FPU_C_SEQ_S(a, b) FPU_C_EQ_S(a, b)
+#define FPU_C_NGL_S(a, b) FPU_C_EQ_S(a, b)
+#define FPU_C_LT_S(a, b) FPU_C_OLT_S(a, b)
+#define FPU_C_NGE_S(a, b) FPU_C_OLT_S(a, b)
+#define FPU_C_LE_S(a, b) FPU_C_OLE_S(a, b)
+#define FPU_C_NGT_S(a, b) FPU_C_OLE_S(a, b)
 
 // QFSRV: Quadword Funnel Shift Right Variable
 // Concatenates rs || rt (256 bits) and right-shifts by SA bits, taking lower 128 bits.
@@ -1028,8 +1504,6 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
 #define PS2_PROT3W(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(0, 3, 2, 1))
 
 // Additional VU0 operations
-#define PS2_VSQRT(x) sqrtf(x)
-#define PS2_VRSQRT(x) (1.0f / sqrtf(x))
 
 #define GPR_U32(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0U : static_cast<uint32_t>(PS2_EXTRACT_EPI32_0(ctx_ptr->r[reg_idx])))
 #define GPR_S32(ctx_ptr, reg_idx) ((reg_idx == 0) ? 0 : PS2_EXTRACT_EPI32_0(ctx_ptr->r[reg_idx]))
@@ -1095,5 +1569,25 @@ static inline void Ps2SetGprLow64(R5900Context *ctx, int reg, __m128i new_low)
         if (reg_idx != 0)                  \
             ctx_ptr->r[reg_idx] = (val);   \
     } while (0)
+
+// [legendia] The general registers as locals in generated functions (ps2xRecomp gpr_localizer.cpp): the low 64 bits
+// of register n in g[n], a local array with constant indices that the compiler keeps in host registers. The upper 64
+// bits stay in ctx->r[n]. PS2L_LOAD/PS2L_STORE move the low half between them; the SET forms extend as SET_GPR_xx.
+#define PS2L_U32(n) static_cast<uint32_t>(g[n])
+#define PS2L_S32(n) static_cast<int32_t>(g[n])
+#define PS2L_U64(n) (g[n])
+#define PS2L_S64(n) static_cast<int64_t>(g[n])
+#define PS2L_SET_S32(n, val) (g[n] = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(val))))
+#define PS2L_SET_ZE32(n, val) (g[n] = static_cast<uint64_t>(static_cast<uint32_t>(val)))
+#define PS2L_SET_U64(n, val) (g[n] = static_cast<uint64_t>(static_cast<int64_t>(val)))
+#define PS2L_VEC(n) _mm_insert_epi64(ctx->r[n], static_cast<int64_t>(g[n]), 0)
+#define PS2L_SET_VEC(n, val) do { const __m128i _ps2lv = (val); ctx->r[n] = _ps2lv; g[n] = static_cast<uint64_t>(_mm_cvtsi128_si64(_ps2lv)); } while (0)
+#define PS2L_LOAD(n) (g[n] = static_cast<uint64_t>(_mm_cvtsi128_si64(ctx->r[n])))
+#define PS2L_STORE(n) _mm_storel_epi64(reinterpret_cast<__m128i *>(&ctx->r[n]), _mm_cvtsi64_si128(static_cast<int64_t>(g[n])))
+
+// [legendia] A jump into another generated function as a tail call (PS2Runtime::eeTransferCheck/eeTransferTarget). The
+// registers and block cycles are in ctx and the runtime before it (gpr_localizer.cpp stores them).
+#define PS2X_TRANSFER_TO(FN, TARGET) do { if (runtime->eeTransferCheck(ctx, (TARGET))) { [[clang::musttail]] return FN(rdram, ctx, runtime); } return; } while (0)
+#define PS2X_JUMP_TRANSFER(TARGET, SOURCE) do { const PS2Runtime::RecompiledFunction ps2t_fn = runtime->eeTransferTarget(rdram, ctx, (TARGET), (SOURCE)); if (ps2t_fn) { [[clang::musttail]] return ps2t_fn(rdram, ctx, runtime); } return; } while (0)
 
 #endif // PS2_RUNTIME_MACROS_H

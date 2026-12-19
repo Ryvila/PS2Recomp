@@ -1,9 +1,92 @@
 #include "iop_sio2.h"
+#include "iop_mc_format.h"
+#include "ps2x/iop/host_pad.h"
+
+#include <atomic>
+#include <cstdlib>
 
 #include <algorithm>
 #include <filesystem>
 #include <iostream>
 #include <vector>
+
+namespace ps2x::iop
+{
+    namespace
+    {
+        // buttons in bits 0-15, rx/ry/lx/ly in bits 16-47
+        std::atomic<uint64_t> g_hostPad{0xFFFFull | (0x80808080ull << 16)};
+        std::atomic<HostPadHook> g_hostPadHook{nullptr};
+        std::atomic<uint32_t> g_hostRumble{0u}; // the large motor in bits 0-7, the small one in bit 8
+    }
+
+    void setHostPadRumble(HostPadRumble rumble) noexcept
+    {
+        g_hostRumble.store(static_cast<uint32_t>(rumble.large) | (rumble.small ? 0x100u : 0u), std::memory_order_relaxed);
+    }
+
+    HostPadRumble hostPadRumble() noexcept
+    {
+        const uint32_t v = g_hostRumble.load(std::memory_order_relaxed);
+        return {(v & 0x100u) != 0u, static_cast<uint8_t>(v)};
+    }
+
+    namespace
+    {
+        std::atomic<bool> g_padReadsByGame{false};
+        bool (*g_padReader)(void *, PadReadNow &) = nullptr;
+        void *g_padReaderSelf = nullptr;
+    }
+    void setPadReadsByGame(bool on) noexcept { g_padReadsByGame.store(on, std::memory_order_relaxed); }
+    bool padReadsByGame() noexcept { return g_padReadsByGame.load(std::memory_order_relaxed); }
+    void setPadReader(bool (*reader)(void *self, PadReadNow &out), void *self) noexcept
+    {
+        g_padReader = reader;
+        g_padReaderSelf = self;
+    }
+    bool padReadNow(PadReadNow &out) noexcept { return g_padReader && g_padReader(g_padReaderSelf, out); }
+
+    namespace
+    {
+        std::atomic<int64_t> g_padLatencyMarks[256] = {};
+    }
+    void setPadLatencyMark(uint8_t value, int64_t dueNs) noexcept { g_padLatencyMarks[value].store(dueNs, std::memory_order_relaxed); }
+    int64_t padLatencyMark(uint8_t value) noexcept { return g_padLatencyMarks[value].load(std::memory_order_relaxed); }
+
+    void setHostPadHook(HostPadHook hook) noexcept
+    {
+        g_hostPadHook.store(hook, std::memory_order_release);
+    }
+
+    void setHostPadState(const HostPadState &state) noexcept
+    {
+        const uint64_t packed = static_cast<uint64_t>(state.buttons) | (static_cast<uint64_t>(state.rx) << 16) |
+                                (static_cast<uint64_t>(state.ry) << 24) | (static_cast<uint64_t>(state.lx) << 32) |
+                                (static_cast<uint64_t>(state.ly) << 40);
+        g_hostPad.store(packed, std::memory_order_relaxed);
+    }
+
+    HostPadState hostPadState() noexcept
+    {
+        const uint64_t packed = g_hostPad.load(std::memory_order_relaxed);
+        HostPadState state;
+        state.buttons = static_cast<uint16_t>(packed & 0xFFFFu);
+        state.rx = static_cast<uint8_t>(packed >> 16);
+        state.ry = static_cast<uint8_t>(packed >> 24);
+        state.lx = static_cast<uint8_t>(packed >> 32);
+        state.ly = static_cast<uint8_t>(packed >> 40);
+        if (const HostPadHook hook = g_hostPadHook.load(std::memory_order_acquire))
+            hook(state);
+        return state;
+    }
+
+    // [legendia] The host buttons without the recording/replay hook, for debug output: the hook must see exactly one
+    // call per pad read, or the reads within a vblank are miscounted (a recording then replays a press one read early).
+    static uint16_t hostButtonsForLog() noexcept
+    {
+        return static_cast<uint16_t>(g_hostPad.load(std::memory_order_relaxed) & 0xFFFFu);
+    }
+}
 
 namespace ps2x::iop::detail
 {
@@ -19,7 +102,6 @@ namespace ps2x::iop::detail
         constexpr uint32_t kRecvOnePortOpen = 0x100u;
         constexpr uint32_t kRecvTwoPortsOpen = 0x200u;
         constexpr uint32_t kCtrlStart = 0x1u;
-        constexpr uint32_t kCtrlResetFifos = 0xCu;
     }
 
     void IopMemoryCard::attach(const std::string &path)
@@ -47,19 +129,9 @@ namespace ps2x::iop::detail
     bool IopMemoryCard::open(const std::string &path)
     {
         close();
-        std::error_code ec;
         const size_t expected = static_cast<size_t>(kRawPageSize) * kPageCount;
-        if (!std::filesystem::exists(path, ec))
-        {
-            // A new card is blank flash; the game formats it like a fresh retail card.
-            std::ofstream create(path, std::ios::binary);
-            if (!create)
-                return false;
-            const std::vector<uint8_t> blank(expected, 0xFFu);
-            create.write(reinterpret_cast<const char *>(blank.data()), static_cast<std::streamsize>(blank.size()));
-            if (!create)
-                return false;
-        }
+        if (!createMemoryCardFile(path))
+            return false;
 
         m_file.open(path, std::ios::binary | std::ios::in | std::ios::out);
         if (!m_file)
@@ -207,11 +279,10 @@ namespace ps2x::iop::detail
             break;
         case 0x1F808268u:
             m_ctrl = value;
-            if ((value & kCtrlResetFifos) != 0u)
-            {
-                m_fifoIn.clear();
-                m_fifoOut.clear();
-            }
+            // [legendia] Bits 2-3 are set in SIO2MAN's resting value (0x3BC) and in every start it writes (0x3BD), so
+            // they do not reset the FIFOs: SIO2MAN writes a pad command by register before the start, and clearing
+            // here threw the reply away (sio2d then saw no controller and ds2u_d never started). PCSX2 clears the
+            // reply FIFO only at power-on, likewise.
             if ((value & kCtrlStart) != 0u)
             {
                 // Replies are produced as bytes arrive, so the transfer is complete once it starts.
@@ -375,14 +446,33 @@ namespace ps2x::iop::detail
         { return index < command.size() ? command[index] : 0u; };
         const uint8_t cmd = arg(0);
         const uint8_t id = modeId();
+        {
+            static unsigned long s_n = 0; // [legendia] debug: PS2X_PAD_LOG=1
+            static const bool s_on = std::getenv("PS2X_PAD_LOG") != nullptr;
+            static int s_pressedLogs = 0;
+            const uint16_t buttons = s_on ? hostButtonsForLog() : 0xFFFFu;
+            const bool pressed = buttons != 0xFFFFu;
+            if (s_on && (s_n < 40 || (s_n % 600) == 0 || (pressed && s_pressedLogs++ < 40)))
+                std::cerr << "[ds2] #" << s_n << " cmd=0x" << std::hex << int(cmd) << " id=0x" << int(id)
+                          << " buttons=0x" << buttons << std::dec << " len=" << command.size() << std::endl;
+            ++s_n;
+        }
         std::vector<uint8_t> data;
         const auto pollData = [this]()
         {
-            std::vector<uint8_t> state = {0xFFu, 0xFFu};
+            // [legendia] report the host keyboard/gamepad (see ps2x/iop/host_pad.h)
+            const HostPadState host = hostPadState();
+            std::vector<uint8_t> state = {static_cast<uint8_t>(host.buttons & 0xFFu), static_cast<uint8_t>(host.buttons >> 8)};
             if (m_analog || m_config)
-                state.insert(state.end(), {0x7Fu, 0x7Fu, 0x7Fu, 0x7Fu});
+                state.insert(state.end(), {host.rx, host.ry, host.lx, host.ly});
             if (m_pressure && !m_config)
-                state.insert(state.end(), 12u, 0x00u);
+            {
+                // Pressure order: right, left, up, down, triangle, circle, cross, square, L1, R1, L2, R2.
+                static constexpr uint16_t kPressureBits[12] = {0x0020u, 0x0080u, 0x0010u, 0x0040u, 0x1000u, 0x2000u,
+                                                               0x4000u, 0x8000u, 0x0400u, 0x0800u, 0x0100u, 0x0200u};
+                for (uint16_t bit : kPressureBits)
+                    state.push_back((host.buttons & bit) == 0u ? 0xFFu : 0x00u);
+            }
             return state;
         };
 

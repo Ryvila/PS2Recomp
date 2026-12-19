@@ -107,6 +107,7 @@ private:
 
     void ResetUnlocked();
     void LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
+    void LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut, GSMem::TexturePageCache &cache);
     uint32_t ReadVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const;
     uint32_t ReadTextureVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y);
     void WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value);
@@ -206,6 +207,7 @@ private:
         }
     };
     class RasterWorkers;
+    class SerialRunner; // [legendia]
     // Estimated pixels per group of 8 rows, which is the unit row ranges are split at.
     static constexpr uint32_t kRowGroups = 256u;
     using RowWeights = std::array<uint64_t, kRowGroups>;
@@ -214,11 +216,53 @@ private:
         int begin = 0;
         int end = 0;
     };
+    // [legendia] A cache event inside a batch, before the primitive at index, in stream order.
+    struct BatchEvent
+    {
+        static constexpr uint8_t kTexflush = 1, kClutMove = 2, kClutLoad = 3;
+        size_t index = 0;
+        uint8_t kind = 0;
+        uint32_t page = UINT32_MAX; // kClutMove: the page the palette load left the cache on
+        GSTex0Reg tex0{};           // kClutLoad
+        GSTexClutReg texclut{};
+    };
+    // [legendia] A serial batch (or run of primitives drawn alone), with the cache effects of a TEXFLUSH or palette
+    // load that came before it (lead*) or inside it, drawn in order by the serial runner.
+    struct SerialJob
+    {
+        std::vector<GSPrimitiveBatch> prims;
+        std::vector<std::array<uint32_t, 256>> cluts;
+        std::vector<int32_t> clutIndex;
+        std::vector<BatchEvent> events;
+        uint32_t leadClutPage = UINT32_MAX;
+        bool leadInvalidate = false;
+        bool batched = false;
+        bool invalidateAfter = false;
+        // A frame capture (VRAM copy at this point of the stream) instead of primitives.
+        bool capture = false;
+        GSPresentationRequest display{};
+        // A palette load instead of primitives.
+        bool clutLoad = false;
+        GSTex0Reg tex0{};
+        GSTexClutReg texclut{};
+        // A transfer start (1) or upload (2) instead of primitives.
+        uint8_t transferKind = 0;
+        GSTransferCommand transfer{};
+        std::vector<uint8_t> data;
+        // For the bands, if the cache allows it at the job's turn (DrawBandsJob).
+        bool bands = false;
+        std::vector<RowRange> rows;
+        std::array<uint64_t, 256> weights{};
+        std::bitset<512> writePages;
+        std::bitset<512> texturePages;
+    };
     static void BalanceRows(const RowWeights &weights, uint32_t participants, std::vector<RowRange> &ranges);
     // Band indices in the order participants should take them.
     static void OrderBands(const RowWeights &weights, const std::vector<RowRange> &ranges, std::vector<uint32_t> &order);
 
-    void DrawPrimitive(const GSPrimitiveBatch &batch, const uint32_t *clut = nullptr);
+    // [legendia] batched: the primitive belongs to an untracked queued batch drawn on this thread, so (as in a band)
+    // it never samples memory the batch writes and may sample a chunk of a row before writing it.
+    void DrawPrimitive(const GSPrimitiveBatch &batch, const uint32_t *clut = nullptr, bool batched = false);
     void DrawPrimitiveRows(const GSPrimitiveBatch &batch, const RasterContext &raster);
     void PrepareTexturePageCache(const GSDrawState &state);
     void QueuePrimitive(const GSPrimitiveBatch &batch);
@@ -228,10 +272,25 @@ private:
     // to queue the next batch; anything that touches VRAM or the texture cache waits first.
     void FlushPendingAsyncUnlocked(FlushReason reason);
     void WaitInFlightUnlocked();
+    void BeginBatchVerifyUnlocked(int kind, bool invalidateAfter); // [legendia] PS2X_GS_VERIFY
+    void EndBatchVerifyUnlocked();
+    void ApplyClutReadUnlocked(uint32_t clutPage);
+    void AddPendingEventUnlocked(uint8_t kind, uint32_t page = UINT32_MAX, const GSTex0Reg *tex0 = nullptr,
+                                 const GSTexClutReg *texclut = nullptr);
+    void ApplyBatchEventUnlocked(const BatchEvent &event);
+    void PushSerialJobUnlocked(SerialJob &&job);
+    void DrawSerialJob(SerialJob &job);
+    bool DrawBandsJob(SerialJob &job);
+    void BeginTransferUnlocked(const GSTransferCommand &command);
+    void CaptureVramUnlocked(const GSPresentationRequest &display);
+    bool LoadClutInOrderUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut, GSMem::TexturePageCache &cache);
+    void UploadImageUnlocked(const uint8_t *data, uint32_t sizeBytes);
+    bool LoadClutBehindQueueUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
     void LaunchInFlight(bool tracked, bool inlineBand);
-    void RasterizeInFlightBand(uint32_t index);
+    struct InFlight;
+    void RasterizeInFlightBand(const InFlight &f, uint32_t index);
     void FinishTracked();
-    void FinishUntracked();
+    void FinishUntracked(const InFlight &f);
     void ClearPendingUnlocked();
     uint32_t RasterParticipants() const;
     void DrawSprite(const GSPrimitiveBatch &batch, const RasterContext &raster);
@@ -301,6 +360,7 @@ private:
     uint32_t SampleTexel(const TextureSampler &sampler, int u, int v);
     static uint32_t ConvertTexel(const TextureSampler &sampler, uint32_t raw);
     uint32_t SampleTextureAxes(const TextureSampler &sampler, const TextureAxis &u, const TextureAxis &v);
+    uint32_t SampleTextureAxesLinear(const TextureSampler &sampler, const TextureAxis &u, const TextureAxis &v);
     uint32_t LookupCLUT(const GSDrawState &state, uint8_t index, uint8_t cpsm, uint8_t csm, uint8_t csa, uint8_t sourcePsm);
 
     void PerformLocalToLocalTransfer();
@@ -352,6 +412,7 @@ private:
     uint64_t m_pendingClutKey = 0;
     // First queued primitive after the latest CLUT load; earlier samples no longer decide the cached page.
     size_t m_pendingClutReadIndex = 0;
+    uint32_t m_pendingClutPage = UINT32_MAX; // [legendia] cache page after the latest palette load that read VRAM
     std::bitset<512> m_pendingWritePages;
     std::bitset<512> m_pendingTexturePages;
     std::bitset<512> m_pendingFramePages;
@@ -363,6 +424,10 @@ private:
     // A tracked batch samples pages it also draws (top bytes under RGB24/Z24 writes only), so it records
     // reads and overwritten words to leave the texture page cache exactly as a serial draw would.
     bool m_pendingTracked = false;
+    // [legendia] Lazy TEXFLUSH: one arrived while primitives were pending (m_pendingTexflush), and whether a
+    // textured primitive was queued after the latest one (then that read decides the cache state anyway).
+    bool m_pendingTexflush = false;
+    bool m_pendingTexflushRead = false;
     // Every queued primitive could join a tracked batch: textured sprites or triangles writing the same pages.
     bool m_pendingTrackable = true;
     uint64_t m_pendingSpanKey = 0;
@@ -370,13 +435,27 @@ private:
     uint64_t m_pendingPixels = 0;
     RowWeights m_pendingRowWeights{};
     std::unique_ptr<RasterWorkers> m_workers;
+    std::unique_ptr<SerialRunner> m_serialRunner; // [legendia]
+    bool m_serialQueued = false;     // jobs queued since the last drain
+    uint32_t m_queueStalePage = UINT32_MAX; // page of a cached copy differing from VRAM when the first was queued
+    std::bitset<512> m_queuedWritePages;
+    std::vector<BatchEvent> m_pendingEvents; // [legendia] see AddPendingEventUnlocked
+    bool m_clutQueued = false;
+    std::atomic<uint32_t> m_capturesQueued{0u}; // [legendia] captures the serial runner has yet to take // [legendia] a queued palette load: the runner owns the palette state until a drain
+    std::bitset<512> m_transferDestPages; // [legendia] pages the latest transfer writes (for queued uploads)
+    // [legendia] The pending primitives are a run drawn alone (in order, pixel by pixel), with the TEXFLUSHes inside.
+    bool m_pendingSerialOnly = false;
+
 
     bool m_async = false;
     std::thread m_gsThread;
     mutable std::mutex m_queueMutex;
     mutable std::condition_variable m_queueReady;
     mutable std::condition_variable m_queueProgress;
-    std::deque<Command> m_queue;
+    // [legendia] Vectors, swapped between producer and GS thread and reused: MSVC's deque put each (large) Command
+    // in a heap block of its own, a malloc on the EE thread and a free on the GS thread per primitive.
+    std::vector<Command> m_queue;
+    std::vector<Command> m_work;
     uint64_t m_queueSubmitted = 0;
     uint64_t m_queueCompleted = 0;
     bool m_queueStop = false;
@@ -406,6 +485,8 @@ private:
         std::vector<RowRange> primRows;
         size_t clutReadIndex = 0;
         uint32_t cachedBefore = UINT32_MAX;
+        // [legendia] A TEXFLUSH queued behind this batch empties the texture cache once the batch is drawn.
+        bool invalidateAfter = false;
         std::vector<RowRange> bands;
         std::vector<uint32_t> order;
         std::bitset<512> kept;
@@ -415,4 +496,5 @@ private:
         std::function<void(uint32_t)> job;
     };
     InFlight m_inflight;
+    InFlight m_runnerInflight; // [legendia] bands launched by the serial runner
 };

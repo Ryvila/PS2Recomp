@@ -16,7 +16,53 @@ namespace ps2recomp
     {
     }
 
+    // [legendia] Macro-mode FMAC operations update the MAC flags and the status register (Z/S and their sticky bits) like
+    // VU1's (ps2_vu0_fmac_flags); the game reads them with CFC2 (e.g. the bounds test at 0x241910 checks sticky S/Z).
+    static bool isMacroFmacFlagOp(const Instruction &inst)
+    {
+        if (inst.rs < COP2_CO)
+            return false;
+        const uint8_t s1 = static_cast<uint8_t>(inst.raw & 0x3F);
+        if (s1 < 0x3C)
+            return s1 <= 0x0F || (s1 >= 0x18 && s1 <= 0x1C) || s1 == 0x1E || (s1 >= 0x20 && s1 <= 0x2A) ||
+                   (s1 >= 0x2C && s1 <= 0x2E);
+        const uint8_t s2 = static_cast<uint8_t>((((inst.raw >> 6) & 0x1F) << 2) | (inst.raw & 0x3));
+        return s2 <= 0x0F || (s2 >= 0x18 && s2 <= 0x1C) || s2 == 0x1E || (s2 >= 0x20 && s2 <= 0x2A) ||
+               (s2 >= 0x2C && s2 <= 0x2E);
+    }
+
     std::string VuTranslator::translate(const Instruction &inst)
+    {
+        std::string code = translateOp(inst);
+        // [legendia] The exact float operations get the lanes the instruction writes (its dest field; the other lanes
+        // of `res` are discarded by the blend, and the flags use only the dest lanes too), so that the runtime checks
+        // and, when needed, falls back to the scalar model only for those (ps2_runtime_macros.h, PS2_VADD_L etc.).
+        // Every translator that uses these macros is lane-wise: result lane i goes to dest lane i.
+        if (inst.rs >= COP2_CO)
+        {
+            static constexpr uint8_t kRev[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+            const unsigned lanes = kRev[inst.vectorInfo.vectorField & 0xFu]; // bit i = lane i (x = bit 0)
+            for (const char *name : {"PS2_VMADD(", "PS2_VMSUB(", "PS2_VADD(", "PS2_VSUB(", "PS2_VMUL("})
+            {
+                const std::string from(name);
+                // (_H: PC arithmetic, in the functions the configuration's host_float_functions lists.)
+                const std::string to = from.substr(0, from.size() - 1) + fmt::format("{}({}u, ", m_codeGenerator.m_hostFloat ? "_H" : "_L", lanes);
+                for (size_t at = code.find(from); at != std::string::npos; at = code.find(from, at + to.size()))
+                    code.replace(at, from.size(), to);
+            }
+        }
+        // Only in functions that read or write the status/MAC register: the flags cost ~10 instructions per operation,
+        // and the game reads them in two places (0x241910's bounds test and the VU0 context save at 0x104208).
+        if (m_codeGenerator.m_vu0FlagsLive && isMacroFmacFlagOp(inst) && code.find("__m128 res =") != std::string::npos)
+        {
+            const size_t close = code.rfind('}');
+            if (close != std::string::npos)
+                code.insert(close, fmt::format("ps2_vu0_fmac_flags(ctx, res, {}u); ", (inst.raw >> 21) & 0xFu));
+        }
+        return code;
+    }
+
+    std::string VuTranslator::translateOp(const Instruction &inst)
     {
         uint8_t format = inst.rs; // Use parsed rs field for COP2 format
         uint8_t rt = inst.rt;
@@ -263,22 +309,10 @@ namespace ps2recomp
                 }
                 case VU0_S2_VCLIPw:
                 {
+                    // [legendia] Against +|w| and -|w|, flags in the hardware order (bit 0 = +x): see ps2_vclip.
                     uint8_t field = inst.function & 0x3;
-                    std::string shuffle_pattern = fmt::format("_MM_SHUFFLE({},{},{},{})", field, field, field, field);
-
-                    return fmt::format(
-                        "{{ __m128 fs = ctx->vu0_vf[{}]; "
-                        "__m128 ft = _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {}); "
-                        "__m128 neg_ft = _mm_xor_ps(ft, _mm_castsi128_ps(_mm_set1_epi32(0x80000000))); "
-                        "__m128 gt = _mm_cmpgt_ps(fs, ft); "
-                        "__m128 lt = _mm_cmplt_ps(fs, neg_ft); "
-                        "uint32_t gt_mask = (uint32_t)_mm_movemask_ps(gt); "
-                        "uint32_t lt_mask = (uint32_t)_mm_movemask_ps(lt); "
-                        "uint32_t flags = ((lt_mask & 0x1) << 0) | ((gt_mask & 0x1) << 1) | "
-                        "((lt_mask & 0x2) << 1) | ((gt_mask & 0x2) << 2) | "
-                        "((lt_mask & 0x4) << 2) | ((gt_mask & 0x4) << 3); "
-                        "ctx->vu0_clip_flags = ((ctx->vu0_clip_flags << 6) | (flags & 0x3F)) & 0xFFFFFF; }}",
-                        inst.rd, inst.rt, inst.rt, shuffle_pattern);
+                    return fmt::format("ctx->vu0_clip_flags = ps2_vclip(ctx->vu0_clip_flags, ctx->vu0_vf[{}], ctx->vu0_vf[{}], {});",
+                                       inst.rd, inst.rt, field);
                 }
                 case VU0_S2_VNOP:
                     return fmt::format("// NOP operation, no action needed for VU0");

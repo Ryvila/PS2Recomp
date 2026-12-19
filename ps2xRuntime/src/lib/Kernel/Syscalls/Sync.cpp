@@ -27,6 +27,8 @@ namespace ps2_syscalls
             EeScheduler &ee = scheduler(rdram, ctx, runtime);
             const int result = ee.deleteSemaphore(static_cast<int>(getRegU32(ctx, 4)), interruptSafe);
             setReturnS32(ctx, result);
+            if (!interruptSafe)
+                chargeBiosScheduler(runtime);
             ee.transferIfRequested(interruptSafe);
         }
 
@@ -38,6 +40,8 @@ namespace ps2_syscalls
             EeScheduler &ee = scheduler(rdram, ctx, runtime);
             const int result = ee.signalSemaphore(static_cast<int>(getRegU32(ctx, 4)), interruptSafe);
             setReturnS32(ctx, result);
+            if (!interruptSafe)
+                chargeBiosScheduler(runtime);
             ee.transferIfRequested(interruptSafe);
         }
 
@@ -68,6 +72,7 @@ namespace ps2_syscalls
 
     void CreateSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 112u);
         const uint32_t address = getRegU32(ctx, 4);
         const auto *param = address == 0u ? nullptr : getEeGuestStruct<ee_sema_t>(rdram, address);
         if (!param)
@@ -88,6 +93,7 @@ namespace ps2_syscalls
 
     void DeleteSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 511u);
         deleteSemaphoreImpl(rdram, ctx, runtime, false);
     }
 
@@ -98,21 +104,26 @@ namespace ps2_syscalls
 
     void SignalSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 482u);
         signalSemaphoreImpl(rdram, ctx, runtime, false);
     }
 
     void iSignalSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 85u);
         signalSemaphoreImpl(rdram, ctx, runtime, true);
     }
 
     void WaitSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 390u);
         scheduler(rdram, ctx, runtime).waitSemaphore(static_cast<int>(getRegU32(ctx, 4)));
+        chargeBiosScheduler(runtime); // took the semaphore without blocking
     }
 
     void PollSema(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 81u);
         setReturnS32(ctx,
                      scheduler(rdram, ctx, runtime).pollSemaphore(static_cast<int>(getRegU32(ctx, 4))));
     }

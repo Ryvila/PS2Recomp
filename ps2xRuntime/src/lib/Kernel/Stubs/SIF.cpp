@@ -4,14 +4,26 @@
 #include "../../ps2_iop_transport.h"
 #include "runtime/ps2_address.h"
 #include "runtime/ee_scheduler.h"
+#include "../Syscalls/Helpers/State.h"
 
 #include <algorithm>
+#include <functional>
+#include <unordered_map>
+#include <deque>
 #include <cstring>
 #include <limits>
 #include <vector>
 
+void legendiaClearEeYield() noexcept; // [legendia] ps2_runtime.cpp
+
 namespace ps2_stubs
 {
+    [[maybe_unused]] static void chargeSifSyscall(PS2Runtime *runtime, uint32_t cycles)
+    {
+        if (runtime)
+            runtime->eeChargeCycles(cycles);
+    }
+
     void sceSifCmdIntrHdlr(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         TODO_NAMED("sceSifCmdIntrHdlr", rdram, ctx, runtime);
@@ -80,11 +92,9 @@ namespace ps2_stubs
         uint32_t g_sifGetRegLogCount = 0u;
         uint32_t g_sifSetRegLogCount = 0u;
 
-        constexpr uint32_t kSifRegBootStatus = 0x4u;
         constexpr uint32_t kSifRegMainAddr = 0x80000000u;
         constexpr uint32_t kSifRegSubAddr = 0x80000001u;
         constexpr uint32_t kSifRegMsCom = 0x80000002u;
-        constexpr uint32_t kSifBootReadyMask = 0x00020000u;
 
         void seedDefaultSifRegsLocked()
         {
@@ -97,10 +107,79 @@ namespace ps2_stubs
             g_sifGetRegLogCount = 0u;
             g_sifSetRegLogCount = 0u;
 
-            g_sifRegs[kSifRegBootStatus] = kSifBootReadyMask;
             g_sifRegs[kSifRegMainAddr] = 0u;
             g_sifRegs[kSifRegSubAddr] = 0u;
             g_sifRegs[kSifRegMsCom] = 0u;
+        }
+
+        // [legendia] SIF hardware. Registers 1 MSCOM (written by the EE), 2 SMCOM (written by the IOP), 3 MSFLAG
+        // (an EE write sets bits, an IOP write clears them), 4 SMFLAG (an IOP write sets bits, an EE write clears
+        // them), 5 CTRL. The 0x80000000+ numbers are EE kernel variables (g_sifRegs). SIF0 (IOP -> EE, DMA channel
+        // 5): the IOP's entries wait in order until the EE arms the channel (sceSifSetDChain); an entry with the
+        // interrupt flag (a command packet) ends the armed chain and raises DMAC cause 5.
+        struct SifHardware
+        {
+            std::mutex mutex;
+            uint32_t mscom = 0u;
+            uint32_t smcom = 0u;
+            uint32_t msflag = 0u;
+            uint32_t smflag = 0u;
+            uint32_t ctrl = 0u;
+            bool sif0Armed = false;
+            std::deque<ps2x::iop::SifChunk> sif0;
+        };
+        SifHardware g_sifHw;
+
+        bool sifHardwareRegister(uint32_t reg) noexcept
+        {
+            return reg >= 1u && reg <= 5u;
+        }
+
+        // Writes EE RAM for a SIF0 entry (uncached and KSEG aliases map to physical RAM).
+        void sif0WriteEe(PS2Runtime *runtime, const ps2x::iop::SifChunk &chunk)
+        {
+            if (!runtime || chunk.data.empty())
+                return;
+            uint8_t *rdram = runtime->memory().getRDRAM();
+            const uint32_t physical = chunk.eeAddress & 0x1FFFFFFFu;
+            if (!rdram || physical >= PS2_RAM_SIZE || chunk.data.size() > PS2_RAM_SIZE - physical)
+                return;
+            std::memcpy(rdram + physical, chunk.data.data(), chunk.data.size());
+        }
+
+        // Delivers queued SIF0 entries while the channel is armed (on the EE thread: the IOP runs there).
+        void sif0Deliver(PS2Runtime *runtime)
+        {
+            bool raise = false;
+            {
+                std::lock_guard<std::mutex> lock(g_sifHw.mutex);
+                while (g_sifHw.sif0Armed && !g_sifHw.sif0.empty())
+                {
+                    ps2x::iop::SifChunk chunk = std::move(g_sifHw.sif0.front());
+                    g_sifHw.sif0.pop_front();
+                    sif0WriteEe(runtime, chunk);
+                    static const bool s_log = std::getenv("PS2X_SIF_LOG") != nullptr;
+                    if (s_log && chunk.interrupt && chunk.data.size() >= 12u)
+                    {
+                        uint32_t cid = 0u;
+                        std::memcpy(&cid, chunk.data.data() + 8u, 4u);
+                        std::cerr << "[sif iop->ee] deliver cid=0x" << std::hex << cid << " to=0x" << chunk.eeAddress << std::dec
+                                  << " queued=" << g_sifHw.sif0.size() << std::endl;
+                    }
+                    if (chunk.interrupt)
+                    {
+                        g_sifHw.sif0Armed = false;
+                        raise = true;
+                        break;
+                    }
+                }
+            }
+            if (raise && runtime)
+            {
+                runtime->memory().setSif0Armed(false);
+                runtime->memory().raiseDStatChannel(5u);
+                runtime->eeScheduler().dispatchIrq(true, 5u);
+            }
         }
 
         bool shouldTraceSifReg(uint32_t reg)
@@ -163,6 +242,10 @@ namespace ps2_stubs
             return false;
         }
 
+        // [legendia] The ranges are checked and copied a 4 KB page at a time: every boundary of the guest's address map
+        // (RAM and its mirrors, the scratchpad and its alias, the copyable regions) is page-aligned, so the first byte
+        // of a page decides for the whole page, and the page is contiguous on the host. Same result as byte for byte.
+        constexpr uint32_t kEeRangePage = 4096u;
         bool canAccessEeRange(const uint8_t *rdram, uint32_t address, uint32_t sizeBytes)
         {
             if (!rdram)
@@ -177,9 +260,10 @@ namespace ps2_stubs
             {
                 return false;
             }
-            for (uint32_t i = 0u; i < sizeBytes; ++i)
+            for (uint64_t at = address, end = static_cast<uint64_t>(address) + sizeBytes; at < end;
+                 at = (at & ~static_cast<uint64_t>(kEeRangePage - 1u)) + kEeRangePage)
             {
-                const uint32_t byteAddress = address + i;
+                const uint32_t byteAddress = static_cast<uint32_t>(at);
                 if (!isCopyableGuestAddress(byteAddress) || getConstMemPtr(rdram, byteAddress) == nullptr)
                 {
                     return false;
@@ -193,12 +277,15 @@ namespace ps2_stubs
             if ((!destination && sizeBytes != 0u) || !canAccessEeRange(rdram, address, sizeBytes))
                 return false;
             auto *bytes = static_cast<uint8_t *>(destination);
-            for (uint32_t i = 0u; i < sizeBytes; ++i)
+            for (uint32_t done = 0u; done < sizeBytes;)
             {
-                const uint8_t *source = getConstMemPtr(rdram, address + i);
+                const uint32_t at = address + done;
+                const uint32_t n = std::min(sizeBytes - done, kEeRangePage - (at & (kEeRangePage - 1u)));
+                const uint8_t *source = getConstMemPtr(rdram, at);
                 if (!source)
                     return false;
-                bytes[i] = *source;
+                std::memcpy(bytes + done, source, n);
+                done += n;
             }
             return true;
         }
@@ -209,12 +296,15 @@ namespace ps2_stubs
                 return false;
             ps2TraceGuestRangeWrite(rdram, address, sizeBytes, "SIF IOP-to-EE DMA", nullptr);
             const auto *bytes = static_cast<const uint8_t *>(source);
-            for (uint32_t i = 0u; i < sizeBytes; ++i)
+            for (uint32_t done = 0u; done < sizeBytes;)
             {
-                uint8_t *destination = getMemPtr(rdram, address + i);
+                const uint32_t at = address + done;
+                const uint32_t n = std::min(sizeBytes - done, kEeRangePage - (at & (kEeRangePage - 1u)));
+                uint8_t *destination = getMemPtr(rdram, at);
                 if (!destination)
                     return false;
-                *destination = bytes[i];
+                std::memmove(destination, bytes + done, n);
+                done += n;
             }
             return true;
         }
@@ -222,8 +312,15 @@ namespace ps2_stubs
 
     void resetSifState()
     {
-        std::lock_guard<std::mutex> lock(g_sifCmdStateMutex);
-        seedDefaultSifRegsLocked();
+        {
+            std::lock_guard<std::mutex> lock(g_sifCmdStateMutex);
+            seedDefaultSifRegsLocked();
+        }
+        // [legendia] Power-on SIF hardware: the IOP sets its flags (SMFLAG) as it boots.
+        std::lock_guard<std::mutex> lock(g_sifHw.mutex);
+        g_sifHw.mscom = g_sifHw.smcom = g_sifHw.msflag = g_sifHw.smflag = g_sifHw.ctrl = 0u;
+        g_sifHw.sif0Armed = false;
+        g_sifHw.sif0.clear();
     }
 
     bool dispatchSifCommand(uint8_t *rdram,
@@ -325,6 +422,7 @@ namespace ps2_stubs
 
     void sceSifDmaStat(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeSifSyscall(runtime, 79u);
         (void)rdram;
         (void)runtime;
         (void)getRegU32(ctx, 4); // trid
@@ -463,9 +561,16 @@ namespace ps2_stubs
 
     void sceSifGetReg(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeSifSyscall(runtime, 91u);
         const uint32_t reg = getRegU32(ctx, 4);
         uint32_t value = 0u;
         bool shouldLog = false;
+        if (sifHardwareRegister(reg))
+        {
+            std::lock_guard<std::mutex> lock(g_sifHw.mutex);
+            value = reg == 1u ? g_sifHw.mscom : reg == 2u ? g_sifHw.smcom : reg == 3u ? g_sifHw.msflag : reg == 4u ? g_sifHw.smflag : g_sifHw.ctrl;
+        }
+        else
         {
             std::lock_guard<std::mutex> lock(g_sifCmdStateMutex);
             auto it = g_sifRegs.find(reg);
@@ -617,24 +722,106 @@ namespace ps2_stubs
         setReturnU32(ctx, prev);
     }
 
+    // [legendia] The SIF syscalls' BIOS kernel cost (SCPH-70012, PCSX2's cycle model, scripts/analysis/kernel_cycles.py sif).
+    // Their libkernel thunks charge nothing themselves, so this is the whole syscall: SetDma ~228 cycles plus ~144
+    // per transfer (isceSifSetDma 204 + 144), SetDChain 84 (i: 60), DmaStat 79, SetReg 88, GetReg 91, StopDma 80.
+    static void sifSetDChainBody(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+    static void sifSetDmaBody(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+
     void isceSifSetDChain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        sceSifSetDChain(rdram, ctx, runtime);
+        chargeSifSyscall(runtime, 60u);
+        sifSetDChainBody(rdram, ctx, runtime);
     }
 
     void isceSifSetDma(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        sceSifSetDma(rdram, ctx, runtime);
+        chargeSifSyscall(runtime, 204u + 144u * std::min<uint32_t>(getRegU32(ctx, 5), 32u));
+        sifSetDmaBody(rdram, ctx, runtime);
     }
 
     void sceSifSetDChain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)rdram;
-        (void)runtime;
-        setReturnS32(ctx, 0);
+        chargeSifSyscall(runtime, 84u);
+        sifSetDChainBody(rdram, ctx, runtime);
     }
 
     void sceSifSetDma(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        chargeSifSyscall(runtime, 228u + 144u * std::min<uint32_t>(getRegU32(ctx, 5), 32u));
+        sifSetDmaBody(rdram, ctx, runtime);
+    }
+
+    static void sifSetDChainBody(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        (void)rdram;
+        // [legendia] Arms SIF0 (channel 5) to receive the IOP's next entries; a waiting packet arrives now.
+        {
+            std::lock_guard<std::mutex> lock(g_sifHw.mutex);
+            g_sifHw.sif0Armed = true;
+        }
+        if (runtime)
+        {
+            runtime->memory().setSif0Armed(true);
+            sif0Deliver(runtime);
+        }
+        setReturnS32(ctx, 0);
+    }
+
+    uint32_t sifIopGetReg(uint32_t reg) noexcept
+    {
+        std::lock_guard<std::mutex> lock(g_sifHw.mutex);
+        switch (reg)
+        {
+        case 1u:
+            return g_sifHw.mscom;
+        case 2u:
+            return g_sifHw.smcom;
+        case 3u:
+            return g_sifHw.msflag;
+        case 4u:
+            return g_sifHw.smflag;
+        default:
+            return g_sifHw.ctrl;
+        }
+    }
+
+    void sifIopSetReg(uint32_t reg, uint32_t value) noexcept
+    {
+        std::lock_guard<std::mutex> lock(g_sifHw.mutex);
+        switch (reg)
+        {
+        case 1u:
+            break; // MSCOM belongs to the EE
+        case 2u:
+            g_sifHw.smcom = value;
+            break;
+        case 3u:
+            g_sifHw.msflag &= ~value;
+            break;
+        case 4u:
+            g_sifHw.smflag |= value;
+            break;
+        default:
+            g_sifHw.ctrl = value;
+            break;
+        }
+    }
+
+    void sif0Push(PS2Runtime *runtime, std::vector<ps2x::iop::SifChunk> chunks) noexcept
+    {
+        static const bool s_log = std::getenv("PS2X_SIF_LOG") != nullptr;
+        if (s_log)
+            std::cerr << "[sif iop->ee] push " << chunks.size() << " armed=" << g_sifHw.sif0Armed << std::endl;
+        {
+            std::lock_guard<std::mutex> lock(g_sifHw.mutex);
+            for (ps2x::iop::SifChunk &chunk : chunks)
+                g_sifHw.sif0.push_back(std::move(chunk));
+        }
+        sif0Deliver(runtime);
+    }
+
+    static void sifSetDmaBody(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t dmatAddr = getRegU32(ctx, 4);
         const uint32_t count = getRegU32(ctx, 5);
@@ -723,8 +910,10 @@ namespace ps2_stubs
                                                                     });
                 }
                 const uint32_t sizeBytes = static_cast<uint32_t>(xfer.size);
-                std::vector<uint8_t> payload(sizeBytes);
-                if (!readEeRange(rdram, xfer.src, payload.data(), sizeBytes) || !runtime->writeIopMemory(xfer.dest, payload.data(), payload.size()))
+                thread_local std::vector<uint8_t> payload; // [legendia] kept between calls (no allocation per transfer)
+                if (payload.size() < sizeBytes)
+                    payload.resize(sizeBytes);
+                if (!readEeRange(rdram, xfer.src, payload.data(), sizeBytes) || !runtime->writeIopMemory(xfer.dest, payload.data(), sizeBytes))
                 {
                     ok = false;
                     break;
@@ -737,6 +926,7 @@ namespace ps2_stubs
                                                                         xfer.src,
                                                                         xfer.dest,
                                                                         static_cast<uint32_t>(xfer.size),
+                                                                        static_cast<uint32_t>(xfer.attr),
                                                                     });
                 }
             }
@@ -758,8 +948,18 @@ namespace ps2_stubs
             return;
         }
 
-        ps2_syscalls::dispatchDmacHandlersForCause(rdram, runtime, 5u);
-
+        // [legendia] An EE -> IOP transfer is SIF1 (channel 6). It used to raise DMAC cause 5 (SIF0) here to drive the
+        // old command stubs; the game's own command handler now runs when the IOP's packets arrive (sif0Deliver).
+        // A RESET command (sceSifResetIop) reboots the IOP; the reboot takes time (2 ms of EE time here, so the EE
+        // clears SMFLAG before the new IOP sets it again), and the old IOP's queued SIF0 entries go with it.
+        if (runtime && runtime->takeIopResetRequest())
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_sifHw.mutex);
+                g_sifHw.sif0.clear();
+            }
+            runtime->scheduleIopReboot(294912000ull / 500ull);
+        }
         setReturnS32(ctx, static_cast<int32_t>(allocateSifDmaTransferId()));
     }
 
@@ -770,10 +970,38 @@ namespace ps2_stubs
 
     void sceSifSetReg(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeSifSyscall(runtime, 88u);
         const uint32_t reg = getRegU32(ctx, 4);
         const uint32_t value = getRegU32(ctx, 5);
         uint32_t prev = 0u;
         bool shouldLog = false;
+        if (sifHardwareRegister(reg))
+        {
+            std::lock_guard<std::mutex> lock(g_sifHw.mutex);
+            switch (reg)
+            {
+            case 1u:
+                prev = g_sifHw.mscom;
+                g_sifHw.mscom = value;
+                break;
+            case 2u:
+                prev = g_sifHw.smcom; // SMCOM belongs to the IOP
+                break;
+            case 3u:
+                prev = g_sifHw.msflag;
+                g_sifHw.msflag |= value;
+                break;
+            case 4u:
+                prev = g_sifHw.smflag;
+                g_sifHw.smflag &= ~value;
+                break;
+            default:
+                prev = g_sifHw.ctrl;
+                g_sifHw.ctrl = value;
+                break;
+            }
+        }
+        else
         {
             std::lock_guard<std::mutex> lock(g_sifCmdStateMutex);
             auto it = g_sifRegs.find(reg);
@@ -840,6 +1068,7 @@ namespace ps2_stubs
 
     void sceSifStopDma(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeSifSyscall(runtime, 80u);
         setReturnS32(ctx, 0);
     }
 

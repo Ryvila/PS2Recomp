@@ -4,8 +4,11 @@
 #include "ps2recomp/elf_parser.h"
 #include "ps2recomp/r5900_decoder.h"
 #include "ps2_runtime_calls.h"
+#include "ps2recomp/Emitters/function_table_emitter.h"
+#include <cstdlib>
 #include <iostream>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <algorithm>
 #include <stdexcept>
@@ -281,6 +284,13 @@ namespace ps2recomp
         bool isEntryFunctionName(const std::string &name)
         {
             return name.rfind("entry_", 0) == 0;
+        }
+
+        // [legendia] Labels inside functions that Ghidra exports as functions (elf_parser.cpp, isInnerLabel).
+        bool isFragmentFunctionName(const std::string &name)
+        {
+            return name.rfind("entry_", 0) == 0 || name.rfind("caseD_", 0) == 0 || name.rfind("switchD_", 0) == 0 ||
+                   name.rfind("LAB_", 0) == 0 || name == "default";
         }
 
         EntryDiscoveryStats discoverAdditionalEntryPointsImpl(
@@ -1072,6 +1082,9 @@ namespace ps2recomp
             m_codeGenerator->setBootstrapInfo(m_bootstrapInfo);
             m_codeGenerator->setConfiguredJumpTables(m_config.jumpTables);
             m_codeGenerator->setEmitInstructionComments(true);
+            m_codeGenerator->m_gameHooks.insert(m_config.gameHooks.begin(), m_config.gameHooks.end());
+            m_codeGenerator->m_hostFloatRanges = m_config.hostFloatRanges;
+            m_codeGenerator->m_functionHooks.insert(m_config.functionHooks.begin(), m_config.functionHooks.end());
 
             fs::create_directories(m_config.outputPath);
 
@@ -1245,6 +1258,7 @@ namespace ps2recomp
 #endif
             }
 
+            mergeFragmentChains();
             discoverAdditionalEntryPoints();
 
             if (failedCount > 0)
@@ -1362,6 +1376,12 @@ namespace ps2recomp
                         const std::string_view resolvedStubName = ps2_runtime_calls::resolveStubName(dispatchName);
                         if (!resolvedSyscallName.empty())
                         {
+                            // [legendia] A kernel syscall (the game's thunk: li v1,N; syscall; jr ra; nop) takes the EE through the BIOS
+                            // exception vector and syscall handler and back with ERET. That fixed path costs 66 cycles with PCSX2's
+                            // instruction costs (BIOS SCPH-70012: 0x80000180 vector, 0x80000280 handler, table at 0x80014F40), and is charged
+                            // here; the kernel function's own body is C++ and not counted. InitAlarm is a library routine, not a thunk.
+                            if (resolvedSyscallName != "InitAlarm")
+                                stub << "runtime->eeChargeCycles(66u); ";
                             stub << "ps2_syscalls::" << resolvedSyscallName << "(rdram, ctx, runtime); ";
                         }
                         else if (!resolvedStubName.empty())
@@ -1386,6 +1406,21 @@ namespace ps2recomp
             if (!generateFunctionHeader())
             {
                 throw std::runtime_error("Failed to generate function header");
+            }
+
+            // [legendia] Direct calls: a JAL whose target the function table gives to a recompiled function calls it
+            // directly (PS2Runtime::callDirect). PS2X_RECOMP_NO_DIRECT_CALLS=1: every JAL through the dispatcher.
+            m_codeGenerator->m_directCallTargets.clear();
+            if (std::getenv("PS2X_RECOMP_NO_DIRECT_CALLS") == nullptr)
+            {
+                std::unordered_set<std::string> recompiledNames;
+                FunctionTableEmitter tableEmitter(*m_codeGenerator);
+                for (const auto &[address, name] : tableEmitter.computeEntries(m_functions, &recompiledNames))
+                    if (recompiledNames.count(name))
+                        m_codeGenerator->m_directCallTargets.emplace(address, name);
+                std::ostringstream msg;
+                msg << "direct calls possible to " << m_codeGenerator->m_directCallTargets.size() << " addresses";
+                m_reporter.progress(msg.str());
             }
 
             std::vector<const Function *> outputFunctions;
@@ -2112,6 +2147,7 @@ namespace ps2recomp
             return prefixMaxEnd[idx] > address;
         };
 
+        std::vector<std::pair<uint32_t, uint32_t>> pointerCallers; // [legendia] functions with an unresolved JALR
         for (const auto &function : m_functions)
         {
             if (!function.isRecompiled || function.isStub || function.isSkipped)
@@ -2141,6 +2177,11 @@ namespace ps2recomp
             ownerTargets.insert(ownerTargets.end(),
                                 analysisResult.indirectFallbackEntryPoints.begin(),
                                 analysisResult.indirectFallbackEntryPoints.end());
+            // [legendia] See the pass after this loop.
+            if (analysisResult.unresolvedIndirectCall && analysisResult.indirectFallbackEntryPoints.empty())
+            {
+                pointerCallers.emplace_back(function.start, function.end);
+            }
 
             for (uint32_t target : analysisResult.externalEntryPoints)
             {
@@ -2160,6 +2201,45 @@ namespace ps2recomp
             }
         }
 
+        // [legendia] A fragment (a label inside a function that Ghidra exported as a function of its own: entry_*,
+        // caseD_*, switchD_*, LAB_*, default) that lies inside a function not nested in any other runs in that
+        // function: its start becomes one of the owner's entries, which the table gives to the owner ahead of the
+        // fragment (function_table_emitter.cpp). Before, the code that reached such an address (a return into it,
+        // the jump to the next fragment, a jump table's case) ran fragment by fragment, every fragment's end a return
+        // through all callers to the scheduler's loop, which started the next one from the table: ~800 000 times a
+        // second in the crowd, an emulator's dispatcher in place of the game's own control flow. In the owner the
+        // branches between them are gotos. Changes where the PS2 cycle model's blocks end (they end at the owner's
+        // branches, not at Ghidra's labels), so not bit-exact with the builds before. PS2X_RECOMP_NO_FRAGMENT_MERGE=1:
+        // as before.
+        if (std::getenv("PS2X_RECOMP_NO_FRAGMENT_MERGE") == nullptr)
+        {
+            std::vector<const Function *> live;
+            for (const auto &f : m_functions)
+                if (f.isRecompiled && !f.isStub && !f.isSkipped && f.end > f.start)
+                    live.push_back(&f);
+            std::sort(live.begin(), live.end(), [](const Function *a, const Function *b)
+                      { return a->start != b->start ? a->start < b->start : a->end > b->end; });
+            const Function *top = nullptr;
+            size_t claimed = 0u;
+            for (const Function *f : live)
+            {
+                if (top && f->start > top->start && f->start < top->end)
+                {
+                    if (isFragmentFunctionName(f->name))
+                    {
+                        m_resumeEntryTargetsByOwner[top->start].push_back(f->start);
+                        ++claimed;
+                    }
+                    continue;
+                }
+                if (!top || f->start >= top->end)
+                    top = f;
+            }
+            std::ostringstream msg;
+            msg << "fragments run in their owner: " << claimed;
+            m_reporter.progress(msg.str());
+        }
+
         const size_t postTransferTargets =
             collectPostTransferEntryTargetsImpl(m_functions, m_decodedFunctions, m_resumeEntryTargetsByOwner);
         if (postTransferTargets > 0u)
@@ -2167,6 +2247,32 @@ namespace ps2recomp
             std::ostringstream msg;
             msg << "registered " << postTransferTargets << " block start(s) after unconditional transfers as resume entries";
             m_reporter.progress(msg.str());
+        }
+
+        // [legendia] A function that calls through a pointer (unresolved JALR) used to take the indirect fallback,
+        // which made it claim every address in it for dispatch: its own start, the starts of the functions nested
+        // in it and their resume entries included (the first owner to claim an address gets it, see
+        // function_table_emitter.cpp). It keeps exactly those claims, an entry for each address something else
+        // registers there instead of one for every instruction, so dispatch goes where it went before.
+        if (!pointerCallers.empty())
+        {
+            std::vector<uint32_t> registered;
+            for (const auto &f : m_functions)
+            {
+                if (f.isRecompiled || f.isStub || f.isSkipped)
+                    registered.push_back(f.start);
+            }
+            for (const auto &[owner, targets] : m_resumeEntryTargetsByOwner)
+                registered.insert(registered.end(), targets.begin(), targets.end());
+            std::sort(registered.begin(), registered.end());
+            registered.erase(std::unique(registered.begin(), registered.end()), registered.end());
+            for (const auto &[start, end] : pointerCallers)
+            {
+                auto &targets = m_resumeEntryTargetsByOwner[start];
+                for (auto it = std::lower_bound(registered.begin(), registered.end(), start);
+                     it != registered.end() && *it < end; ++it)
+                    targets.push_back(*it);
+            }
         }
 
         size_t totalTargets = 0u;
@@ -2197,6 +2303,78 @@ namespace ps2recomp
                 << " owner function(s)";
             m_reporter.progress(msg.str());
         }
+    }
+
+    // [legendia] A chain of fragments (see isFragmentFunctionName) right after a function's end (or after nop padding
+    // of at most 4 words) belongs to it: the function is extended over them, so the code that runs on from its end or
+    // jumps between them stays in one function (discoverAdditionalEntryPoints then gives their starts to it). A chain
+    // with no function before it extends its first fragment. Before, the end of each was a trip through the scheduler.
+    void PS2Recompiler::mergeFragmentChains()
+    {
+        if (std::getenv("PS2X_RECOMP_NO_FRAGMENT_MERGE") != nullptr)
+            return;
+        std::vector<Function *> live;
+        for (auto &f : m_functions)
+            if (f.isRecompiled && !f.isStub && !f.isSkipped && f.end > f.start)
+                live.push_back(&f);
+        std::sort(live.begin(), live.end(), [](const Function *a, const Function *b)
+                  { return a->start != b->start ? a->start < b->start : a->end > b->end; });
+        auto zeroGap = [&](uint32_t from, uint32_t to)
+        {
+            if (to < from || to - from > 16u)
+                return false;
+            for (uint32_t a = from; a < to; a += 4u)
+                if (!m_elfParser->isValidAddress(a) || m_elfParser->readWord(a) != 0u)
+                    return false;
+            return true;
+        };
+        Function *top = nullptr;
+        uint32_t topEnd = 0u;
+        std::vector<std::pair<Function *, uint32_t>> extended;
+        size_t merged = 0u;
+        auto finish = [&]()
+        {
+            if (top && topEnd > top->end)
+                extended.emplace_back(top, topEnd);
+        };
+        for (Function *f : live)
+        {
+            if (top && f->start < topEnd)
+            {
+                // Nested in the current function (or overlapping it): it runs there already.
+                if (isFragmentFunctionName(f->name) && f->end > topEnd)
+                {
+                    topEnd = f->end;
+                    ++merged;
+                }
+                continue;
+            }
+            if (top && isFragmentFunctionName(f->name) && zeroGap(topEnd, f->start))
+            {
+                topEnd = f->end;
+                ++merged;
+                continue;
+            }
+            finish();
+            top = f;
+            topEnd = f->end;
+        }
+        finish();
+        for (auto &[f, end] : extended)
+        {
+            const uint32_t oldEnd = f->end;
+            f->end = end;
+            m_decodedFunctions.erase(f->start);
+            if (!decodeFunction(*f))
+            {
+                f->end = oldEnd;
+                m_decodedFunctions.erase(f->start);
+                decodeFunction(*f);
+            }
+        }
+        std::ostringstream msg;
+        msg << "fragment chains: " << extended.size() << " functions extended over " << merged << " fragments";
+        m_reporter.progress(msg.str());
     }
 
     bool PS2Recompiler::decodeFunction(Function &function)
@@ -2388,6 +2566,16 @@ namespace ps2recomp
 
     bool PS2Recompiler::writeToFile(const std::string &path, const std::string &content)
     {
+        {
+            // [legendia] Leave a file with the same content untouched, so a rebuild only compiles what changed.
+            std::ifstream existing(path); // text mode, as the file is written (CRLF on Windows)
+            if (existing)
+            {
+                const std::string current((std::istreambuf_iterator<char>(existing)), std::istreambuf_iterator<char>());
+                if (current == content)
+                    return true;
+            }
+        }
         std::ofstream file(path);
         if (!file)
         {

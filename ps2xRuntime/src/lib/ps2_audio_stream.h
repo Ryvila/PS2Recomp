@@ -22,13 +22,26 @@ public:
     // Consumer side. Always fills `frames`, padding with silence. After running dry it waits for
     // `prebufferFrames` before resuming, so a slow producer gives gaps instead of a buzz of tiny chunks;
     // beyond `maxLatencyFrames` queued, the oldest frames are skipped to keep audio in sync. With a
-    // target latency, playback speeds up or slows down by up to 5% to hold the queue near it.
+    // target latency, playback speeds up or slows down by up to 5% to hold the queue near it, following the
+    // averaged fill level and gliding (never stepping) between rates.
     // Returns the frames produced.
     size_t pop(int16_t *out, size_t frames);
 
     [[nodiscard]] size_t available() const noexcept;
     [[nodiscard]] uint64_t underruns() const noexcept { return m_underruns.load(std::memory_order_relaxed); }
     [[nodiscard]] uint64_t latencyDroppedFrames() const noexcept { return m_latencyDroppedFrames.load(std::memory_order_relaxed); }
+    // [legendia] Frames played slower / faster than recorded (the rate control: pitch and tempo off by up to 5%).
+    [[nodiscard]] uint64_t slowFrames() const noexcept { return m_slowFrames.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint64_t fastFrames() const noexcept { return m_fastFrames.load(std::memory_order_relaxed); }
+    // [legendia] The playback rate's range since the last call (parts per million, 1000000 = as recorded) and how far
+    // it moved in total (the sum of its steps between callbacks: a rate that wanders back and forth is heard as a
+    // wavering pitch).
+    struct RateStats
+    {
+        uint32_t minPpm, maxPpm;
+        uint64_t travelPpm;
+    };
+    RateStats takeRateStats() noexcept;
 
 private:
     std::vector<int16_t> m_samples;
@@ -42,12 +55,23 @@ private:
     bool m_starving = true;
     std::atomic<uint64_t> m_underruns{0};
     std::atomic<uint64_t> m_latencyDroppedFrames{0};
+    std::atomic<uint64_t> m_slowFrames{0};
+    std::atomic<uint64_t> m_fastFrames{0};
+    std::atomic<uint32_t> m_rateMinPpm{1000000u};
+    std::atomic<uint32_t> m_rateMaxPpm{1000000u};
+    std::atomic<uint64_t> m_rateTravelPpm{0};
+    double m_lastRatio = 1.0;
+    double m_ratio = 1.0;   // [legendia] the playback rate (see pop)
+    double m_fillAvg = -1.0; // the queue's fill level, averaged (frames; < 0: not yet measured)
 };
 
 // Counters of the active host audio ring for the perf log: callbacks that found it empty, and frames
 // skipped because the game ran more than the latency budget ahead of the device. Both are audible.
 uint64_t spu2AudioPushedFrames();
 uint64_t spu2AudioUnderruns();
+uint64_t spu2AudioSlowFrames(); // [legendia] see Spu2FrameRing::slowFrames
+uint64_t spu2AudioFastFrames();
+Spu2FrameRing::RateStats spu2AudioRateStats();
 uint64_t spu2AudioLatencyDroppedFrames();
 
 // Plays SPU2 output through the host audio device.

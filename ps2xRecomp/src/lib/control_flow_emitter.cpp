@@ -6,6 +6,7 @@
 #include "ps2_runtime_calls.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <fmt/format.h>
 #include <sstream>
 #include <utility>
@@ -44,7 +45,8 @@ namespace ps2recomp
 
     bool ControlFlowEmitter::hasRealDelaySlot() const
     {
-        return !m_delaySlotOverride.empty() || !isGuestNop(m_delaySlot);
+        // [legendia] A game hook on a nop in the delay slot still has to run (control_flow_emitter delaySlotCode).
+        return !m_delaySlotOverride.empty() || !isGuestNop(m_delaySlot) || m_gen.m_gameHooks.contains(m_delaySlot.address);
     }
 
     bool ControlFlowEmitter::isCallLikeEdge() const
@@ -121,6 +123,9 @@ namespace ps2recomp
         }
 
         code += m_gen.translateInstruction(m_delaySlot);
+        // [legendia] A game hook on the delay slot instruction runs after it, before the branch or call takes effect.
+        if (m_gen.m_gameHooks.contains(m_delaySlot.address))
+            code += fmt::format("\n    legendiaGameHook(0x{:x}u, rdram, ctx, runtime);", m_delaySlot.address);
         return code;
     }
 
@@ -131,11 +136,21 @@ namespace ps2recomp
             return;
         }
 
-        m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, delayPc());
-        m_ss << fmt::format("{}ctx->in_delay_slot = true;\n", indent);
-        m_ss << fmt::format("{}ctx->branch_pc = 0x{:X}u;\n", indent, branchPc());
-
         const std::string code = delaySlotCode();
+        // [legendia] The pc and the delay-slot flags are read only by what the delay slot instruction can reach:
+        // guest memory's slow path and exceptions (EPC = the branch), runtime calls, a game hook. An instruction that
+        // only computes registers stores none of them (they were four stores at every branch).
+        auto has = [&](const char *t) { return code.find(t) != std::string::npos; };
+        const bool needsFlags = has("READ") || has("WRITE") || has("TraceGuest") || has("runtime") || has("Signal") ||
+                                has("throw") || has("ps2_") || has("Hook") || has("ctx->pc") || has("return") ||
+                                has("ctx->in_delay_slot") || has("ctx->branch_pc");
+        if (needsFlags)
+        {
+            m_ss << fmt::format("{}ctx->pc = 0x{:X}u;\n", indent, delayPc());
+            m_ss << fmt::format("{}ctx->in_delay_slot = true;\n", indent);
+            m_ss << fmt::format("{}ctx->branch_pc = 0x{:X}u;\n", indent, branchPc());
+        }
+
         std::istringstream lines(code);
         std::string line;
         while (std::getline(lines, line))
@@ -146,7 +161,8 @@ namespace ps2recomp
             }
         }
 
-        m_ss << fmt::format("{}ctx->in_delay_slot = false;\n", indent);
+        if (needsFlags)
+            m_ss << fmt::format("{}ctx->in_delay_slot = false;\n", indent);
     }
 
     void ControlFlowEmitter::emitResumeFromDelaySlotEntry()
@@ -156,7 +172,10 @@ namespace ps2recomp
             return;
         }
 
-        m_ss << fmt::format("    if (ctx->pc == 0x{:X}u) {{\n", delayPc());
+        // [legendia] Reached only by entering at the delay slot (the resume switch, or a branch into it): the
+        // fallthrough jumps over this block to label_br (function_emitter.cpp). It used to be
+        // `if (ctx->pc == delay slot)` on the fallthrough path, which needed every instruction to store its pc.
+        m_ss << "    {\n";
         emitDelaySlot("        ");
         m_ss << fmt::format("        ctx->pc = 0x{:X}u;\n", fallthroughPc());
 
@@ -170,6 +189,7 @@ namespace ps2recomp
         }
 
         m_ss << "    }\n";
+        m_ss << fmt::format("label_br_0x{:x}:\n", branchPc());
     }
 
     void ControlFlowEmitter::emitInternalTarget(uint32_t target, uint32_t sourcePc, std::string_view indent)
@@ -207,6 +227,23 @@ namespace ps2recomp
         m_ss << fmt::format("{}}}\n", indent);
     }
 
+    // [legendia] A jump to a static address in another function: a tail call to the function the table gives it
+    // (PS2X_TRANSFER_TO, ps2_runtime_macros.h); without one, a return to the scheduler as before.
+    // PS2X_RECOMP_NO_TAIL_TRANSFERS=1: every such jump returns to the scheduler.
+    bool ControlFlowEmitter::tailTransfersOn()
+    {
+        static const bool s_on = std::getenv("PS2X_RECOMP_NO_TAIL_TRANSFERS") == nullptr;
+        return s_on;
+    }
+
+    std::string ControlFlowEmitter::staticTransfer(uint32_t target) const
+    {
+        const auto it = m_gen.m_directCallTargets.find(target);
+        if (!tailTransfersOn() || it == m_gen.m_directCallTargets.end())
+            return "return;";
+        return fmt::format("PS2X_TRANSFER_TO({}, 0x{:X}u);", it->second, target);
+    }
+
     bool ControlFlowEmitter::emitDirectFunctionJumpIfAvailable(uint32_t target, StaticBranchKind kind, std::string_view indent)
     {
         if (kind != StaticBranchKind::Jump)
@@ -220,13 +257,34 @@ namespace ps2recomp
             return false;
         }
 
-        m_ss << indent << functionName << "(rdram, ctx, runtime); return;\n";
+        if (tailTransfersOn() && m_gen.m_directCallTargets.contains(target))
+            m_ss << indent << staticTransfer(target) << "\n";
+        else
+            m_ss << indent << functionName << "(rdram, ctx, runtime); return;\n";
         return true;
     }
 
     void ControlFlowEmitter::emitExternalJumpDispatch(uint32_t target, StaticBranchKind kind, std::string_view indent)
     {
         const bool isCall = kind == StaticBranchKind::Call;
+        // [legendia] A call to a recompiled function the table registers at the target: called directly.
+        if (isCall)
+        {
+            const auto direct = m_gen.m_directCallTargets.find(target);
+            if (direct != m_gen.m_directCallTargets.end())
+            {
+                m_ss << fmt::format("{}if (!runtime->callDirect(rdram, ctx, {}, 0x{:X}u, 0x{:X}u, 0x{:X}u)) {{\n", indent,
+                                    direct->second, target, branchPc(), fallthroughPc());
+                m_ss << fmt::format("{}    return;\n", indent);
+                m_ss << fmt::format("{}}}\n", indent);
+                return;
+            }
+        }
+        if (!isCall && tailTransfersOn())
+        {
+            m_ss << fmt::format("{}PS2X_JUMP_TRANSFER(0x{:X}u, 0x{:X}u);\n", indent, target, branchPc());
+            return;
+        }
         emitRuntimeBranchDispatch(fmt::format("0x{:X}u", target),
                                   branchPc(),
                                   isCall ? fallthroughPc() : 0u,
@@ -268,6 +326,11 @@ namespace ps2recomp
             return;
         }
 
+        if (tailTransfersOn())
+        {
+            m_ss << indent << "PS2X_JUMP_TRANSFER(" << jumpTargetExpression << ", 0x" << fmt::format("{:X}", branchPc()) << "u);\n";
+            return;
+        }
         emitRuntimeBranchDispatch(jumpTargetExpression,
                                   branchPc(),
                                   0u,
@@ -304,6 +367,12 @@ namespace ps2recomp
         {
             m_ss << indent << "    ctx->pc = getRegU32(ctx, 31);\n";
         }
+        // [legendia] A kernel syscall (the game's thunk: li v1,N; syscall; jr ra; nop) takes the EE through the BIOS
+        // exception vector and syscall handler and back with ERET. That fixed path costs 66 cycles with PCSX2's
+        // instruction costs (BIOS SCPH-70012: 0x80000180 vector, 0x80000280 handler, table at 0x80014F40), and is
+        // charged here; the kernel function's own body is C++ and not counted. InitAlarm is a library routine.
+        if (isSyscall && handlerName != "InitAlarm")
+            m_ss << indent << "    runtime->eeChargeCycles(66u);\n";
         m_ss << indent << "    " << (isSyscall ? "ps2_syscalls::" : "ps2_stubs::")
              << handlerName << "(rdram, ctx, runtime);\n";
         m_ss << indent << "}\n";
@@ -503,7 +572,7 @@ namespace ps2recomp
             else
             {
                 m_ss << fmt::format("            ctx->pc = 0x{:X}u;\n", target);
-                m_ss << "            return;\n";
+                m_ss << "            " << staticTransfer(target) << "\n";
             }
             m_ss << "        }\n";
         }
@@ -524,7 +593,7 @@ namespace ps2recomp
             else
             {
                 m_ss << fmt::format("            ctx->pc = 0x{:X}u;\n", target);
-                m_ss << "            return;\n";
+                m_ss << "            " << staticTransfer(target) << "\n";
             }
             m_ss << "        }\n";
         }

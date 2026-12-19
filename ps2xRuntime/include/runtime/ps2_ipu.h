@@ -4,9 +4,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <cstring>
 #include <functional>
 #include <vector>
+
+// [legendia] Decoding commands (IDEC, BDEC, CSC) run so far: the presentation tells a playing movie by it (legendia.ini
+// [graphics] fmv_aspect). Only a count; it changes nothing the game sees.
+uint32_t ps2IpuDecodeCount() noexcept;
 
 // Image Processing Unit: MPEG-1/2 intra decoding and colour conversion fed through the
 // IPU FIFOs (0x10007000/0x10007010) or the toIPU/fromIPU DMA channels.
@@ -44,6 +48,8 @@ public:
     // Decoded data becomes visible after a hardware-like latency; games re-arm fromIPU expecting the IPU to lag.
     size_t outputBytes() const noexcept { return std::min(m_output.size(), m_releasedBytes); }
     void advance(uint64_t eeCycles);
+    // [legendia] advance() would change nothing (no output waiting to be released, the latency counter at rest).
+    bool advanceIsNoop() const noexcept { return m_releasedBytes >= m_output.size() && m_releaseCycles == 0u; }
     // Latency before output becomes visible: games re-arm fromIPU right after starting a command and
     // expect no data yet. Keep it short; movie players busy-wait on the drain.
     static constexpr uint64_t kEeCyclesPerMacroblock = 64u;
@@ -111,7 +117,38 @@ private:
     InputSource m_inputSource;
     std::vector<uint8_t> m_dmaInput;
     size_t m_dmaCursor = 0;
-    std::deque<uint8_t> m_output;
+    // [legendia] The output FIFO, contiguous: bytes [m_outputHead, size) are queued. A std::deque<uint8_t> (blocks of
+    // 16 bytes in MSVC) took a fifth of the EE thread during films (insert of each 384-byte macroblock, erase per
+    // quadword read).
+    class ByteFifo
+    {
+    public:
+        size_t size() const noexcept { return m_bytes.size() - m_head; }
+        void clear() noexcept
+        {
+            m_bytes.clear();
+            m_head = 0;
+        }
+        void append(const uint8_t *data, size_t n) { m_bytes.insert(m_bytes.end(), data, data + n); }
+        void take(uint8_t *dst, size_t n)
+        {
+            std::memcpy(dst, m_bytes.data() + m_head, n);
+            m_head += n;
+            if (m_head == m_bytes.size())
+                clear();
+            else if (m_head >= 65536u && m_head * 2u >= m_bytes.size())
+            {
+                m_bytes.erase(m_bytes.begin(), m_bytes.begin() + static_cast<std::ptrdiff_t>(m_head));
+                m_head = 0;
+            }
+        }
+        void resize(size_t n) { m_bytes.resize(m_head + n); }
+
+    private:
+        std::vector<uint8_t> m_bytes;
+        size_t m_head = 0;
+    };
+    ByteFifo m_output;
     size_t m_releasedBytes = 0;
     uint64_t m_releaseCycles = 0;
 

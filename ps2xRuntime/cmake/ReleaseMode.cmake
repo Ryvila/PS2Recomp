@@ -12,18 +12,28 @@ function(EnableFastReleaseMode TargetName)
                 /O2 # speed
                 /Ob2 # inline aggressively
                 /Oi # intrinsics
-                /GL # whole program opt
                 /Gy # function-level linking
                 /Gw # global data in COMDAT
                 /GF # string pooling
                 /Zc:inline # remove unreferenced inline
-                /fp:fast # fast math (graphics friendly)
+                # [legendia] not /fp:fast: it lets the compiler assume no NaN/Inf, while the PS2 FPU emulation must see
+                # those bit patterns (on the PS2 they are ordinary numbers), and fused multiply-adds round differently.
+                /fp:precise
                 /DNDEBUG
                 /arch:AVX2 # Advanced Vector Extensions 2
                 /GS- # Disable Buffer Security Check (faster)
-                /Qspectre- # Disable Spectre mitigations (faster)
             >
         )
+        # [legendia] No contraction into FMA either (clang's precise model allows it within an expression).
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+            target_compile_options(${TargetName} PRIVATE $<$<CONFIG:Release>:/clang:-ffp-contract=off>)
+        endif()
+        # [legendia] clang-cl rejects /Qspectre- and handles LTO itself; keep these for real MSVC only.
+        if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+            target_compile_options(${TargetName} PRIVATE
+                $<$<CONFIG:Release>:/GL /Qspectre->
+            )
+        endif()
 
         if(TARGET ${TargetName})
             target_link_options(${TargetName} PRIVATE

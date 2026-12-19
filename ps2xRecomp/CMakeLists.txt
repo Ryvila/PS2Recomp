@@ -11,31 +11,29 @@ include(FetchContent)
 
 FetchContent_Declare(
     elfio
-    GIT_REPOSITORY https://github.com/serge1/ELFIO.git
-    GIT_TAG Release_3.12
-    GIT_SHALLOW TRUE
+    # [legendia] A source archive of the commit tag Release_3.12 points to, so the build needs no Git.
+    URL https://github.com/serge1/ELFIO/archive/8ae6cec5d60495822ecd57d736f66149da9b1830.zip
 )
 FetchContent_MakeAvailable(elfio)
 
 FetchContent_Declare(
     toml11
-    GIT_REPOSITORY https://github.com/ToruNiina/toml11.git
-    GIT_TAG v4.4.0
+    # [legendia] A source archive of the commit tag v4.4.0 points to, so the build needs no Git.
+    URL https://github.com/ToruNiina/toml11/archive/be08ba2be2a964edcdb3d3e3ea8d100abc26f286.zip
 )
 FetchContent_MakeAvailable(toml11)
 
 FetchContent_Declare(
     fmt
-    GIT_REPOSITORY https://github.com/fmtlib/fmt.git
-    GIT_TAG 12.1.0
+    # [legendia] A source archive of the commit tag 12.1.0 points to, so the build needs no Git.
+    URL https://github.com/fmtlib/fmt/archive/407c905e45ad75fc29bf0f9bb7c5c2fd3475976f.zip
 )
 FetchContent_MakeAvailable(fmt)
  
 FetchContent_Declare(
     libdwarf
-    GIT_REPOSITORY https://github.com/davea42/libdwarf-code.git
-    GIT_TAG v2.2.0
-    GIT_SHALLOW TRUE
+    # [legendia] A source archive of the commit tag v2.2.0 points to, so the build needs no Git.
+    URL https://github.com/davea42/libdwarf-code/archive/2e088b983562860f497b4fd789a3e61524eb857c.zip
 )
 
 set(BUILD_DWARFDUMP    OFF CACHE BOOL "" FORCE)
@@ -51,8 +49,8 @@ set(LIBDWARF_INCLUDE_DIR "${libdwarf_SOURCE_DIR}/src/lib/libdwarf")
 
 FetchContent_Declare(
     rabbitizer
-    GIT_REPOSITORY https://github.com/Decompollaborate/rabbitizer.git
-    GIT_TAG 1.14.3
+    # [legendia] A source archive of the commit tag 1.14.3 points to, so the build needs no Git.
+    URL https://github.com/Decompollaborate/rabbitizer/archive/d5804fa488474830a47fbf9f3693048ec1e45589.zip
 )
 FetchContent_MakeAvailable(rabbitizer)
 
@@ -119,6 +117,14 @@ target_link_libraries(ps2_recomp
 PRIVATE
     ps2_recomp_lib
 )
+
+# [legendia] The IOP module translator (IRX files -> iop_native.inc for ps2xIOP); standalone, no libraries.
+add_executable(ps2_iop_recomp src/iop_tool/iop_recomp.cpp)
+target_compile_features(ps2_iop_recomp PRIVATE cxx_std_20)
+
+# [legendia] Extracts the game's ISO and writes its disc layout (DISC_LAYOUT.txt); standalone, no libraries.
+add_executable(ps2_iso_extract src/iso_tool/iso_extract.cpp)
+target_compile_features(ps2_iso_extract PRIVATE cxx_std_20)
 
 install(TARGETS ps2_recomp ps2_recomp_lib
     RUNTIME DESTINATION bin

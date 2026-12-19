@@ -2,6 +2,7 @@
 #include "CD.h"
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
+#include "ps2x/iop/host_clock.h"
 
 namespace ps2_stubs
 {
@@ -209,6 +210,20 @@ namespace ps2_stubs
         const uint32_t a0 = getRegU32(ctx, 4); // usually lbn
         const uint32_t a1 = getRegU32(ctx, 5); // usually sector count
         const uint32_t a2 = getRegU32(ctx, 6); // usually destination buffer
+        {
+            // [legendia] debug: trace the first CD reads
+            // PS2X_CD_LOG=1 traces every read with the registered file and offset it falls in.
+            static uint32_t s_cdReadTrace = 0;
+            static const bool s_cdLogAll = std::getenv("PS2X_CD_LOG") != nullptr;
+            if (s_cdLogAll || s_cdReadTrace++ < 64)
+            {
+                CdFileEntry hit;
+                const bool known = findRegisteredCdFileForLbn(a0, hit);
+                std::cerr << "[sceCdRead:call] vblank=" << std::dec << (runtime ? runtime->eeScheduler().currentVSyncTick() : 0u) << " lbn=0x" << std::hex << std::hex << a0 << " sectors=0x" << a1 << " buf=0x" << a2
+                          << " ra=0x" << getRegU32(ctx, 31) << " file=" << (known ? hit.hostPath.filename().string() : std::string("?"))
+                          << "+0x" << (known ? a0 - hit.baseLbn : 0u) << std::dec << std::endl;
+            }
+        }
 
         struct CdReadArgs
         {
@@ -517,7 +532,7 @@ namespace ps2_stubs
             return;
         }
 
-        std::time_t now = std::time(nullptr);
+        std::time_t now = ps2x::iop::guestNow(); // [legendia] emulated RTC (host_clock.h)
         std::tm localTm{};
 #ifdef _WIN32
         localtime_s(&localTm, &now);

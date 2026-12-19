@@ -16,6 +16,29 @@ namespace
             return std::numeric_limits<int32_t>::min();
         return static_cast<int32_t>(scaled);
     }
+
+    // [legendia] MAX/MINI compare the raw words as sign-magnitude integers and return one of them unchanged; ABS
+    // clears the sign bit (as the EE FPU's MAX.S/MIN.S/ABS.S, ps2autotests tests/cpu/ee_fpu/arithmetic).
+    float vuWordOp(float a, float b, bool isMax)
+    {
+        uint32_t wa, wb;
+        std::memcpy(&wa, &a, sizeof(wa));
+        std::memcpy(&wb, &b, sizeof(wb));
+        const uint32_t r = isMax ? ps2sf::maxBits(wa, wb) : ps2sf::minBits(wa, wb);
+        float out;
+        std::memcpy(&out, &r, sizeof(out));
+        return out;
+    }
+
+    float vuAbsWord(float a)
+    {
+        uint32_t w;
+        std::memcpy(&w, &a, sizeof(w));
+        w &= 0x7FFFFFFFu;
+        float out;
+        std::memcpy(&out, &w, sizeof(out));
+        return out;
+    }
 }
 
 // ============================================================================
@@ -99,9 +122,8 @@ void VU1Interpreter::execUpper(uint32_t instr)
     case 0x12:
     case 0x13: // MAXbc
     {
-        float bc = broadcast(vt, op & 3);
         for (int c = 0; c < 4; c++)
-            result[c] = (vs[c] > bc) ? vs[c] : bc;
+            result[c] = vuWordOp(m_state.vf[fs][c], m_state.vf[ft][op & 3], true);
         applyDest(vd, result, dest);
         return;
     }
@@ -110,9 +132,8 @@ void VU1Interpreter::execUpper(uint32_t instr)
     case 0x16:
     case 0x17: // MINIbc
     {
-        float bc = broadcast(vt, op & 3);
         for (int c = 0; c < 4; c++)
-            result[c] = (vs[c] < bc) ? vs[c] : bc;
+            result[c] = vuWordOp(m_state.vf[fs][c], m_state.vf[ft][op & 3], false);
         applyDest(vd, result, dest);
         return;
     }
@@ -134,7 +155,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         return;
     case 0x1D: // MAXi
         for (int c = 0; c < 4; c++)
-            result[c] = (vs[c] > i) ? vs[c] : i;
+            result[c] = vuWordOp(m_state.vf[fs][c], m_state.i, true);
         applyDest(vd, result, dest);
         return;
     case 0x1E: // MULi
@@ -144,7 +165,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         return;
     case 0x1F: // MINIi
         for (int c = 0; c < 4; c++)
-            result[c] = (vs[c] < i) ? vs[c] : i;
+            result[c] = vuWordOp(m_state.vf[fs][c], m_state.i, false);
         applyDest(vd, result, dest);
         return;
     case 0x20: // ADDq
@@ -204,7 +225,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         return;
     case 0x2B: // MAX
         for (int c = 0; c < 4; c++)
-            result[c] = (vs[c] > vt[c]) ? vs[c] : vt[c];
+            result[c] = vuWordOp(m_state.vf[fs][c], m_state.vf[ft][c], true);
         applyDest(vd, result, dest);
         return;
     case 0x2C: // SUB
@@ -226,7 +247,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
         return;
     case 0x2F: // MINI
         for (int c = 0; c < 4; c++)
-            result[c] = (vs[c] < vt[c]) ? vs[c] : vt[c];
+            result[c] = vuWordOp(m_state.vf[fs][c], m_state.vf[ft][c], false);
         applyDest(vd, result, dest);
         return;
 
@@ -374,7 +395,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
             return;
         case 0x1D: // ABS
             for (int c = 0; c < 4; c++)
-                result[c] = std::fabs(vs[c]);
+                result[c] = vuAbsWord(m_state.vf[fs][c]);
             applyDest(vtDest, result, dest);
             return;
         case 0x1E: // MULAi

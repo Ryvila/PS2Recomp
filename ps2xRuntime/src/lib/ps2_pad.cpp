@@ -1,6 +1,8 @@
 #include "runtime/ps2_pad.h"
 #include "ps2_host_backend.h"
+#include "runtime/host/host_sdl3.h" // [legendia] PS2X_* input macros (SDL3 host or raylib)
 #include <cstring>
+#include <atomic>
 
 namespace
 {
@@ -25,6 +27,10 @@ namespace
     constexpr uint16_t PAD_L2 = 0x0100u;
 }
 
+// [legendia] Scripted presses (PS2X_AUTOPAD), merged into every pad read; set by the present loop.
+static std::atomic<uint16_t> g_legendiaScriptedPress{0};
+void legendiaSetScriptedPadPress(uint16_t pressedMask) { g_legendiaScriptedPress.store(pressedMask, std::memory_order_relaxed); }
+
 bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
 {
     if (!data || size < 32)
@@ -39,49 +45,49 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
 
     uint16_t btns = 0xFFFFu;
     constexpr int kGamepad = 0;
-    const bool useGamepad = IsGamepadAvailable(kGamepad);
+    const bool useGamepad = PS2X_IS_GAMEPAD_AVAILABLE(kGamepad);
     auto clearBit = [&btns](uint16_t mask)
     { btns &= ~mask; };
 
     if (useGamepad)
     {
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_UP))
+        if (PS2X_IS_GAMEPAD_BUTTON_DOWN(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_UP))
             clearBit(PAD_UP);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_DOWN))
+        if (PS2X_IS_GAMEPAD_BUTTON_DOWN(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_DOWN))
             clearBit(PAD_DOWN);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_LEFT))
+        if (PS2X_IS_GAMEPAD_BUTTON_DOWN(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_LEFT))
             clearBit(PAD_LEFT);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT))
+        if (PS2X_IS_GAMEPAD_BUTTON_DOWN(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT))
             clearBit(PAD_RIGHT);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN))
+        if (PS2X_IS_GAMEPAD_BUTTON_DOWN(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN))
             clearBit(PAD_CROSS);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))
+        if (PS2X_IS_GAMEPAD_BUTTON_DOWN(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))
             clearBit(PAD_CIRCLE);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT))
+        if (PS2X_IS_GAMEPAD_BUTTON_DOWN(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT))
             clearBit(PAD_SQUARE);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_UP))
+        if (PS2X_IS_GAMEPAD_BUTTON_DOWN(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_UP))
             clearBit(PAD_TRIANGLE);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_1))
+        if (PS2X_IS_GAMEPAD_BUTTON_DOWN(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_1))
             clearBit(PAD_L1);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
+        if (PS2X_IS_GAMEPAD_BUTTON_DOWN(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
             clearBit(PAD_R1);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_2))
+        if (PS2X_IS_GAMEPAD_BUTTON_DOWN(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_2))
             clearBit(PAD_L2);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_2))
+        if (PS2X_IS_GAMEPAD_BUTTON_DOWN(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_2))
             clearBit(PAD_R2);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT))
+        if (PS2X_IS_GAMEPAD_BUTTON_DOWN(kGamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT))
             clearBit(PAD_START);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_LEFT))
+        if (PS2X_IS_GAMEPAD_BUTTON_DOWN(kGamepad, GAMEPAD_BUTTON_MIDDLE_LEFT))
             clearBit(PAD_SELECT);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_THUMB))
+        if (PS2X_IS_GAMEPAD_BUTTON_DOWN(kGamepad, GAMEPAD_BUTTON_LEFT_THUMB))
             clearBit(PAD_L3);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_THUMB))
+        if (PS2X_IS_GAMEPAD_BUTTON_DOWN(kGamepad, GAMEPAD_BUTTON_RIGHT_THUMB))
             clearBit(PAD_R3);
 
-        float lx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_X);
-        float ly = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_Y);
-        float rx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_X);
-        float ry = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_Y);
+        float lx = PS2X_GET_GAMEPAD_AXIS(kGamepad, GAMEPAD_AXIS_LEFT_X);
+        float ly = PS2X_GET_GAMEPAD_AXIS(kGamepad, GAMEPAD_AXIS_LEFT_Y);
+        float rx = PS2X_GET_GAMEPAD_AXIS(kGamepad, GAMEPAD_AXIS_RIGHT_X);
+        float ry = PS2X_GET_GAMEPAD_AXIS(kGamepad, GAMEPAD_AXIS_RIGHT_Y);
         data[6] = static_cast<uint8_t>(128 + lx * 127);
         data[7] = static_cast<uint8_t>(128 + ly * 127);
         data[4] = static_cast<uint8_t>(128 + rx * 127);
@@ -89,36 +95,37 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     }
     else
     {
-        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
+        if (PS2X_IS_KEY_DOWN(KEY_UP) || PS2X_IS_KEY_DOWN(KEY_W))
             clearBit(PAD_UP);
-        if (IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S))
+        if (PS2X_IS_KEY_DOWN(KEY_DOWN) || PS2X_IS_KEY_DOWN(KEY_S))
             clearBit(PAD_DOWN);
-        if (IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A))
+        if (PS2X_IS_KEY_DOWN(KEY_LEFT) || PS2X_IS_KEY_DOWN(KEY_A))
             clearBit(PAD_LEFT);
-        if (IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D))
+        if (PS2X_IS_KEY_DOWN(KEY_RIGHT) || PS2X_IS_KEY_DOWN(KEY_D))
             clearBit(PAD_RIGHT);
-        if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
+        if (PS2X_IS_KEY_DOWN(KEY_X) || PS2X_IS_KEY_DOWN(KEY_SPACE))
             clearBit(PAD_CROSS);
-        if (IsKeyDown(KEY_C) || IsKeyDown(KEY_ESCAPE))
+        if (PS2X_IS_KEY_DOWN(KEY_C) || PS2X_IS_KEY_DOWN(KEY_ESCAPE))
             clearBit(PAD_CIRCLE);
-        if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
+        if (PS2X_IS_KEY_DOWN(KEY_Z) || PS2X_IS_KEY_DOWN(KEY_KP_0))
             clearBit(PAD_SQUARE);
-        if (IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
+        if (PS2X_IS_KEY_DOWN(KEY_V) || PS2X_IS_KEY_DOWN(KEY_KP_1))
             clearBit(PAD_TRIANGLE);
-        if (IsKeyDown(KEY_Q))
+        if (PS2X_IS_KEY_DOWN(KEY_Q))
             clearBit(PAD_L1);
-        if (IsKeyDown(KEY_E))
+        if (PS2X_IS_KEY_DOWN(KEY_E))
             clearBit(PAD_R1);
-        if (IsKeyDown(KEY_LEFT_SHIFT))
+        if (PS2X_IS_KEY_DOWN(KEY_LEFT_SHIFT))
             clearBit(PAD_L2);
-        if (IsKeyDown(KEY_RIGHT_SHIFT))
+        if (PS2X_IS_KEY_DOWN(KEY_RIGHT_SHIFT))
             clearBit(PAD_R2);
-        if (IsKeyDown(KEY_ENTER))
+        if (PS2X_IS_KEY_DOWN(KEY_ENTER))
             clearBit(PAD_START);
-        if (IsKeyDown(KEY_TAB))
+        if (PS2X_IS_KEY_DOWN(KEY_TAB))
             clearBit(PAD_SELECT);
     }
 
+    btns &= static_cast<uint16_t>(~g_legendiaScriptedPress.load(std::memory_order_relaxed));
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);
     return true;

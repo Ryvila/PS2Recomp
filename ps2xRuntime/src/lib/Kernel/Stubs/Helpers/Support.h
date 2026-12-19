@@ -1382,7 +1382,8 @@ namespace
         mem.writeIORegister(channelBase + 0x00u, chcr);
         mem.processPendingTransfers();
 
-        std::vector<uint32_t> completedCauses = mem.consumeCompletedDmacCauses();
+        std::vector<uint32_t> completedCauses;
+        mem.consumeCompletedDmacCauses(completedCauses);
         if (completedCauses.empty() && (mem.readIORegister(channelBase + 0x00u) & 0x100u) == 0u)
         {
             if (channelBase == 0x10008000u)
@@ -1468,7 +1469,9 @@ namespace
             std::lock_guard<std::mutex> lock(g_dmaStubMutex);
             g_dmaPendingPolls[channelBase] = 1;
         }
-        for (const uint32_t completedCause : mem.consumeCompletedDmacCauses())
+        std::vector<uint32_t> completedCausesNow;
+        mem.consumeCompletedDmacCauses(completedCausesNow);
+        for (const uint32_t completedCause : completedCausesNow)
         {
             ps2_syscalls::dispatchDmacHandlersForCause(rdram, runtime, completedCause);
         }
@@ -1965,14 +1968,21 @@ namespace
     {
         if (!runtime || !runtime->syncCoreSubsystems())
             return;
-        auto &regs = runtime->memory().gs();
-        regs.pmode = env.pmode;
-        regs.smode2 = env.smode2;
-        regs.dispfb1 = env.dispfb;
-        regs.display1 = env.display;
-        regs.dispfb2 = env.dispfb;
-        regs.display2 = env.display;
-        regs.bgcolor = env.bgcolor;
+        // [legendia] Only writes display registers, which only the vblank marker (scanout) and the GS frontend read
+        // on the feed thread; in queue order the EE does not have to wait (PS2Memory::runInFeedOrder). EE-side
+        // reads of these registers sync first.
+        PS2Memory &mem = runtime->memory();
+        const GsDispEnvMem e = env;
+        mem.runInFeedOrder([&mem, e]
+                           {
+            auto &regs = mem.gs();
+            regs.pmode = e.pmode;
+            regs.smode2 = e.smode2;
+            regs.dispfb1 = e.dispfb;
+            regs.display1 = e.display;
+            regs.dispfb2 = e.dispfb;
+            regs.display2 = e.display;
+            regs.bgcolor = e.bgcolor; });
     }
 
     static void applyGsRegPairs(PS2Runtime *runtime, const GsRegPairMem *pairs, size_t pairCount)

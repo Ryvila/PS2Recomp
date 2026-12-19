@@ -3,6 +3,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
+#include "vu_host_float.h"
 
 #include <cmath>
 #include <cstring>
@@ -92,7 +93,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
         if (addr + 16 <= dataSize)
         {
             float tmp[4];
-            std::memcpy(tmp, vuData + addr, 16);
+            vu1DepsRead(addr, 16u); std::memcpy(tmp, vuData + addr, 16);
             applyDest(m_state.vf[it], tmp, dest);
         }
         return;
@@ -133,7 +134,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
             else
                 comp = 3;
             uint32_t v;
-            std::memcpy(&v, vuData + addr + comp * 4, 4);
+            vu1DepsRead(addr, 16u, static_cast<uint8_t>(1u << comp)); std::memcpy(&v, vuData + addr + comp * 4, 4);
             if (it != 0)
                 m_state.vi[it] = (int32_t)(int16_t)(v & 0xFFFF);
         }
@@ -447,7 +448,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
                 if (addr + 16 <= dataSize)
                 {
                     float tmp[4];
-                    std::memcpy(tmp, vuData + addr, 16);
+                    vu1DepsRead(addr, 16u); std::memcpy(tmp, vuData + addr, 16);
                     applyDest(m_state.vf[vfT], tmp, dest);
                 }
                 if (viS != 0)
@@ -477,7 +478,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
                 if (addr + 16 <= dataSize)
                 {
                     float tmp[4];
-                    std::memcpy(tmp, vuData + addr, 16);
+                    vu1DepsRead(addr, 16u); std::memcpy(tmp, vuData + addr, 16);
                     applyDest(m_state.vf[vfT], tmp, dest);
                 }
                 return;
@@ -496,59 +497,44 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
                 }
                 return;
             }
+            // [legendia] DIV/SQRT/RSQRT: the FDIV unit's digit recurrence on the raw words, bit-exact with the PS2
+            // (ps2_softfloat.h, the same as the EE FPU's DIV.S/SQRT.S/RSQRT.S). Status I (0x10): 0/0, the root of a
+            // negative number; D (0x20): a non-zero number over zero.
             case 0x38: // DIV
             {
                 int fsf = (instr >> 21) & 0x3;
                 int ftf = (instr >> 23) & 0x3;
-                const float num = normalizeOperand(m_state.vf[vfS][fsf]);
-                const float den = normalizeOperand(m_state.vf[vfT][ftf]);
-                uint32_t statusDi = 0u;
-                float result = 0.0f;
-                if (den == 0.0f)
-                {
-                    statusDi = num == 0.0f ? 0x10u : 0x20u;
-                    result = std::signbit(num) != std::signbit(den)
-                                 ? -std::numeric_limits<float>::max()
-                                 : std::numeric_limits<float>::max();
-                }
-                else
-                {
-                    result = num / den;
-                }
-                uint32_t ignoredFlags = 0u;
-                result = normalizeResult(result, ignoredFlags);
-                queueQ(result, 7u, statusDi);
+                uint32_t num, den;
+                std::memcpy(&num, &m_state.vf[vfS][fsf], 4);
+                std::memcpy(&den, &m_state.vf[vfT][ftf], 4);
+                const ps2sf::DivResult d = vuhf::fdiv(num, den);
+                float result;
+                std::memcpy(&result, &d.bits, 4);
+                queueQ(result, 7u, (d.invalid ? 0x10u : 0u) | (d.divByZero ? 0x20u : 0u));
                 return;
             }
             case 0x39: // SQRT
             {
                 int ftf = (instr >> 23) & 0x3;
-                const float val = normalizeOperand(m_state.vf[vfT][ftf]);
-                queueQ(std::sqrt(std::fabs(val)), 7u,
-                       val < 0.0f ? 0x10u : 0u);
+                uint32_t val;
+                std::memcpy(&val, &m_state.vf[vfT][ftf], 4);
+                const ps2sf::DivResult d = vuhf::fsqrt(val);
+                float result;
+                std::memcpy(&result, &d.bits, 4);
+                queueQ(result, 7u, d.invalid ? 0x10u : 0u);
                 return;
             }
             case 0x3A: // RSQRT
             {
                 int fsf = (instr >> 21) & 0x3;
                 int ftf = (instr >> 23) & 0x3;
-                const float num = normalizeOperand(m_state.vf[vfS][fsf]);
-                const float radicand = normalizeOperand(m_state.vf[vfT][ftf]);
-                const float den = std::sqrt(std::fabs(radicand));
-                uint32_t statusDi = radicand < 0.0f ? 0x10u : 0u;
-                float result = 0.0f;
-                if (den != 0.0f)
-                    result = num / den;
-                else
-                {
-                    statusDi = num == 0.0f ? 0x10u : 0x20u;
-                    result = std::signbit(num)
-                                 ? -std::numeric_limits<float>::max()
-                                 : std::numeric_limits<float>::max();
-                }
-                uint32_t ignoredFlags = 0u;
-                result = normalizeResult(result, ignoredFlags);
-                queueQ(result, 13u, statusDi);
+                uint32_t num, radicand;
+                std::memcpy(&num, &m_state.vf[vfS][fsf], 4);
+                std::memcpy(&radicand, &m_state.vf[vfT][ftf], 4);
+                const ps2sf::DivResult d = vuhf::frsqrt(num, radicand);
+                float result;
+                std::memcpy(&result, &d.bits, 4);
+                queueQ(result, 13u, (d.invalid ? 0x10u : 0u) | (d.divByZero ? 0x20u : 0u));
                 return;
             }
             case 0x3B: // WAITQ
@@ -591,7 +577,7 @@ void VU1Interpreter::execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSiz
                     else
                         comp = 3;
                     uint32_t v;
-                    std::memcpy(&v, vuData + addr + comp * 4, 4);
+                    vu1DepsRead(addr, 16u, static_cast<uint8_t>(1u << comp)); std::memcpy(&v, vuData + addr + comp * 4, 4);
                     if (viT != 0)
                         m_state.vi[viT] = (int32_t)(int16_t)(v & 0xFFFF);
                 }

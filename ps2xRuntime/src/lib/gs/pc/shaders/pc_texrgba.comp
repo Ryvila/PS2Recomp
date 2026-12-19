@@ -1,0 +1,58 @@
+#version 450
+// [legendia] PC renderer (gs/pc/, linear images): a texture cache entry (pc_vram.comp mode 10, raw texel
+// values in row order) as an RGBA image, the CLUT or TEXA applied as pc_draw.frag readTexel does. Bilinear draws sample
+// it with the GPU's filter (pc_draw.frag replacementTexel) instead of four texel reads and four CLUT reads each.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Tc { uint tc[]; };
+layout(set = 0, binding = 1, std140) uniform Pal { uvec4 pal[64]; }; // the CLUT from CSA on (entry v at v)
+layout(set = 0, binding = 2, rgba8) uniform writeonly image2D uOut;
+
+layout(push_constant, std430) uniform Push
+{
+    uvec4 a; // the entry's first word, x0 | y0 << 16 (the image's first texel), w | h << 16, TEXA as pc_draw.frag texInfo.z
+} p;
+
+vec4 unpackRgba(uint v)
+{
+    return vec4(float(v & 0xFFu), float((v >> 8) & 0xFFu), float((v >> 16) & 0xFFu), float(v >> 24));
+}
+vec4 expand16T(uint v, uint texa)
+{
+    float ta0 = float(texa & 0xFFu), ta1 = float((texa >> 8) & 0xFFu);
+    bool aem = (texa & 0x10000u) != 0u;
+    vec3 rgb = vec3(float((v & 31u) << 3), float(((v >> 5) & 31u) << 3), float(((v >> 10) & 31u) << 3));
+    bool stp = (v & 0x8000u) != 0u;
+    float a = stp ? ta1 : ((aem && (v & 0x7FFFu) == 0u) ? 0.0 : ta0);
+    return vec4(rgb, a);
+}
+
+void main()
+{
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= (p.a.z & 0xFFFFu) || id.y >= (p.a.z >> 16))
+        return;
+    uint x = (p.a.y & 0xFFFFu) + id.x, y = (p.a.y >> 16) + id.y;
+    uint e = p.a.x;
+    uint h0 = tc[e], h1 = tc[e + 1u], vbits = tc[e + 2u];
+    uint sb = vbits == 24u ? 32u : vbits;
+    uint bit = ((y - (h0 >> 16)) * (h1 & 0xFFFFu) + (x - (h0 & 0xFFFFu))) * sb;
+    uint word = tc[e + 3u + (bit >> 5)];
+    uint v = sb == 32u ? word : (word >> (bit & 31u)) & ((1u << sb) - 1u);
+    uint texa = p.a.w;
+    vec4 c;
+    if (vbits == 8u || vbits == 4u)
+    {
+        uint q = pal[v >> 2u][v & 3u];
+        c = (texa & 0x20000u) != 0u ? expand16T(q, texa) : unpackRgba(q);
+    }
+    else if (vbits == 16u)
+        c = expand16T(v, texa);
+    else
+    {
+        c = unpackRgba(v);
+        if (vbits == 24u)
+            c.a = ((texa & 0x10000u) != 0u && (v & 0xFFFFFFu) == 0u) ? 0.0 : float(texa & 0xFFu);
+    }
+    imageStore(uOut, ivec2(id), c / 255.0);
+}

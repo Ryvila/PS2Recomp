@@ -1,3 +1,6 @@
+#include <map>
+#include <iostream>
+#include <cstdlib>
 #include "Common.h"
 #include "RPC.h"
 #include "../../ps2_iop_transport.h"
@@ -256,6 +259,9 @@ namespace ps2_syscalls
         uint32_t clientPtr = getRegU32(ctx, 4);
         uint32_t rpcId = getRegU32(ctx, 5);
         uint32_t mode = getRegU32(ctx, 6);
+        static const bool s_rpcLog = std::getenv("PS2X_RPC_LOG") != nullptr; // [legendia] debug, read once
+        if (s_rpcLog)
+            std::cerr << "[ee-rpc] bind client=0x" << std::hex << clientPtr << " sid=0x" << rpcId << " mode=" << mode << std::dec << std::endl;
 
         t_SifRpcClientData *client = reinterpret_cast<t_SifRpcClientData *>(getMemPtr(rdram, clientPtr));
 
@@ -348,6 +354,27 @@ namespace ps2_syscalls
         const uint32_t mode = getRegU32(ctx, 6);
         const uint32_t sendBuf = getRegU32(ctx, 7);
         const uint32_t stackPointer = getRegU32(ctx, 29);
+        {
+            static std::map<uint32_t, int> s_perClient; // [legendia] debug
+            static const char *s_rpcLog = std::getenv("PS2X_RPC_LOG");
+            static const int s_rpcLogCap = s_rpcLog ? std::max(5, std::atoi(s_rpcLog)) : 0;
+            // [legendia] PS2X_RPC_LOG_FROM=<vblank>: log every call from that guest vblank on (no per-client cap).
+            static const uint64_t s_rpcFrom = std::getenv("PS2X_RPC_LOG_FROM") ? std::strtoull(std::getenv("PS2X_RPC_LOG_FROM"), nullptr, 10) : UINT64_MAX;
+            const uint64_t vblank = runtime ? runtime->eeScheduler().currentVSyncTick() : 0u;
+            if ((s_rpcLog && s_perClient[clientPtr]++ < s_rpcLogCap) || vblank >= s_rpcFrom)
+            {
+                const uint32_t ssize = getRegU32(ctx, 8);
+                std::cerr << "[ee-rpc] vblank=" << std::dec << vblank << " call client=0x" << std::hex << clientPtr << " fno=0x" << rpcNum << " mode=" << mode
+                          << " ssize=0x" << ssize;
+                if (sendBuf && ssize)
+                {
+                    const uint8_t *p = getConstMemPtr(rdram, sendBuf);
+                    for (uint32_t i = 0; p && i < (vblank >= s_rpcFrom ? ssize : std::min<uint32_t>(ssize, 256u)); i += 4)
+                        std::cerr << " " << *reinterpret_cast<const uint32_t *>(p + i);
+                }
+                std::cerr << std::dec << std::endl;
+            }
+        }
 
         const uint32_t sendSizeRegisters = getRegU32(ctx, 8);
         const uint32_t receiveBufferRegisters = getRegU32(ctx, 9);
@@ -607,6 +634,20 @@ namespace ps2_syscalls
                 }
             }
 
+            {
+                // [legendia] PS2X_RPC_LOG_FROM=<vblank>: also the received buffer of each call from that vblank on.
+                static const uint64_t s_recvFrom = std::getenv("PS2X_RPC_LOG_FROM") ? std::strtoull(std::getenv("PS2X_RPC_LOG_FROM"), nullptr, 10) : UINT64_MAX;
+                const uint64_t vb = runtime ? runtime->eeScheduler().currentVSyncTick() : 0u;
+                if (vb >= s_recvFrom && receiveBuffer != 0u && receiveSize != 0u)
+                {
+                    std::cerr << "[ee-rpc] vblank=" << std::dec << vb << " recv client=0x" << std::hex << clientPtr << " fno=0x" << rpcNum
+                              << " rsize=0x" << receiveSize;
+                    const uint8_t *q = getConstMemPtr(rdram, receiveBuffer);
+                    for (uint32_t i = 0; q && i < receiveSize; i += 4)
+                        std::cerr << " " << *reinterpret_cast<const uint32_t *>(q + i);
+                    std::cerr << std::dec << std::endl;
+                }
+            }
             auto completeClient = [=](R5900Context &base, bool callbackCompleted)
             {
                 {
@@ -700,6 +741,7 @@ namespace ps2_syscalls
             runtime->eeScheduler().invokeCurrent(std::move(invocation));
         }
         finishCall(nullptr, *ctx);
+
     }
 
     void SifRegisterRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -713,9 +755,12 @@ namespace ps2_syscalls
         uint32_t cfunc = 0;
         uint32_t cbuf = 0;
         uint32_t qd = 0;
-        readStackU32(rdram, sp, 0x10, cfunc);
-        readStackU32(rdram, sp, 0x14, cbuf);
-        readStackU32(rdram, sp, 0x18, qd);
+        // [legendia] The EE ABI passes arguments 5-8 in $t0-$t3 (sceSifRegisterRpc(sd, sid, func, buf, cfunc, cbuf, qd)),
+        // not on the stack; reading the stack made `qd` garbage and the queue link below wrote to a random address.
+        (void)sp;
+        cfunc = getRegU32(ctx, 8);
+        cbuf = getRegU32(ctx, 9);
+        qd = getRegU32(ctx, 10);
 
         t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(getMemPtr(rdram, sdPtr));
         if (!sd)
@@ -978,8 +1023,10 @@ namespace ps2_syscalls
         uint32_t sp = getRegU32(ctx, 29);
         uint32_t destExtra = 0;
         uint32_t sizeExtra = 0;
-        readStackU32(rdram, sp, 0x10, destExtra);
-        readStackU32(rdram, sp, 0x14, sizeExtra);
+        // [legendia] Arguments 5 and 6 arrive in $t0/$t1 under the EE ABI.
+        (void)sp;
+        destExtra = getRegU32(ctx, 8);
+        sizeExtra = getRegU32(ctx, 9);
 
         if (sizeExtra > 0 && srcExtra && destExtra)
         {

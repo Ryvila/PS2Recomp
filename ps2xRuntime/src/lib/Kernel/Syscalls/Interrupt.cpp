@@ -83,6 +83,7 @@ namespace ps2_syscalls
 
     void SetVSyncFlag(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 74u);
         const uint32_t flagAddress = getRegU32(ctx, 4);
         const uint32_t tickAddress = getRegU32(ctx, 5);
         if ((flagAddress != 0u && !getEeGuestStruct<uint32_t>(rdram, flagAddress)) ||
@@ -97,26 +98,31 @@ namespace ps2_syscalls
 
     void EnableIntc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 80u);
         setCauseEnabled(rdram, ctx, runtime, false, true);
     }
 
     void iEnableIntc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 56u);
         EnableIntc(rdram, ctx, runtime);
     }
 
     void DisableIntc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 78u);
         setCauseEnabled(rdram, ctx, runtime, false, false);
     }
 
     void iDisableIntc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 55u);
         DisableIntc(rdram, ctx, runtime);
     }
 
     void AddIntcHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 217u);
         addHandler(rdram, ctx, runtime, false);
     }
 
@@ -127,11 +133,13 @@ namespace ps2_syscalls
 
     void RemoveIntcHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 165u);
         removeHandler(rdram, ctx, runtime, false);
     }
 
     void AddDmacHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 210u);
         addHandler(rdram, ctx, runtime, true);
     }
 
@@ -142,6 +150,7 @@ namespace ps2_syscalls
 
     void RemoveDmacHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 165u);
         removeHandler(rdram, ctx, runtime, true);
     }
 
@@ -167,21 +176,25 @@ namespace ps2_syscalls
 
     void EnableDmac(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 80u);
         setCauseEnabled(rdram, ctx, runtime, true, true);
     }
 
     void iEnableDmac(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 56u);
         EnableDmac(rdram, ctx, runtime);
     }
 
     void DisableDmac(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 78u);
         setCauseEnabled(rdram, ctx, runtime, true, false);
     }
 
     void iDisableDmac(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 54u);
         DisableDmac(rdram, ctx, runtime);
     }
 }

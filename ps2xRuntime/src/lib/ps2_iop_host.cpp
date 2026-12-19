@@ -8,6 +8,7 @@
 #include "Kernel/Syscalls/Common.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -131,6 +132,7 @@ bool PS2IopHostAdapter::guestRange(uint32_t address, size_t size, uint8_t *&begi
 
 bool PS2IopHostAdapter::readGuest(uint32_t address, void *destination, size_t size) const
 {
+    offWorkerOnly("readGuest");
     if (!destination && size != 0)
     {
         return false;
@@ -147,8 +149,24 @@ bool PS2IopHostAdapter::readGuest(uint32_t address, void *destination, size_t si
     return true;
 }
 
+bool PS2IopHostAdapter::guestRangeValid(uint32_t address, size_t size) const
+{
+    uint8_t *begin = nullptr;
+    return guestRange(address, size, begin);
+}
+
+void PS2IopHostAdapter::offWorkerOnly(const char *what) const
+{
+    if (!ps2OnIopWorkerThread())
+        return;
+    static std::atomic<uint32_t> s_count{0};
+    if (s_count.fetch_add(1u, std::memory_order_relaxed) < 20u)
+        std::fprintf(stderr, "[iop thread] WARNING: %s called on the IOP thread: it touches EE state outside a sync point\n", what);
+}
+
 bool PS2IopHostAdapter::writeGuest(uint32_t address, const void *source, size_t size)
 {
+    offWorkerOnly("writeGuest");
     if (!source && size != 0)
     {
         return false;
@@ -169,6 +187,7 @@ bool PS2IopHostAdapter::writeGuest(uint32_t address, const void *source, size_t 
 
 bool PS2IopHostAdapter::zeroGuest(uint32_t address, size_t size)
 {
+    offWorkerOnly("zeroGuest");
     uint8_t *destination = nullptr;
     if (!guestRange(address, size, destination))
     {
@@ -236,6 +255,7 @@ uint32_t PS2IopHostAdapter::allocateIopHandle(ps2x::iop::IopHandleKind kind)
 
 uint32_t PS2IopHostAdapter::allocateGuest(uint32_t size, uint32_t alignment)
 {
+    offWorkerOnly("allocateGuest");
     return m_runtime.guestMalloc(size, alignment);
 }
 
@@ -249,6 +269,7 @@ void PS2IopHostAdapter::audioCommand(uint32_t sid,
                                      ps2x::iop::GuestBuffer send,
                                      ps2x::iop::GuestBuffer receive)
 {
+    offWorkerOnly("audioCommand");
     uint8_t *sendPointer = nullptr;
     uint8_t *receivePointer = nullptr;
     if (send.address && !guestRange(send.address, send.size, sendPointer))
@@ -267,8 +288,16 @@ void PS2IopHostAdapter::audioCommand(uint32_t sid,
                                             receive.size);
 }
 
+// [legendia] FNV-1a over every SPU2 output sample, printed with PS2X_RAM_HASH_EVERY ([iophash]): IOP and SPU2 changes are
+// checked against the sound they produce too, not only against EE RAM.
+uint64_t g_legendiaAudioHash = 1469598103934665603ull;
+uint64_t g_legendiaAudioFrames = 0u;
+
 void PS2IopHostAdapter::audioOutput(const int16_t *samples, size_t frames)
 {
+    for (size_t i = 0; i < frames * 2u; ++i)
+        g_legendiaAudioHash = (g_legendiaAudioHash ^ static_cast<uint16_t>(samples[i])) * 1099511628211ull;
+    g_legendiaAudioFrames += frames;
     m_audioOutput.submit(samples, frames);
 }
 
@@ -382,7 +411,7 @@ bool PS2IopHostAdapter::readHostFile(uint64_t handle,
 
     bytesRead = size == 0u
                     ? 0u
-                    : std::fread(destination, 1u, size, it->second.stream);
+                    : (ps2GuestHostWillWrite(destination, size), std::fread(destination, 1u, size, it->second.stream)); // [legendia] DmaMirror
     if (bytesRead < size && std::ferror(it->second.stream))
     {
         std::clearerr(it->second.stream);
@@ -412,6 +441,7 @@ void PS2IopHostAdapter::closeHostFile(uint64_t handle)
 
 int32_t PS2IopHostAdapter::memoryCard(const ps2x::iop::MemoryCardRequest &request)
 {
+    offWorkerOnly("memoryCard");
     using Handler = void (*)(uint8_t *, R5900Context *, PS2Runtime *);
     Handler handler = nullptr;
     switch (request.operation)
@@ -508,10 +538,62 @@ bool PS2IopHostAdapter::invokeGuestFunction(uint64_t callToken,
     return false;
 }
 
+// [legendia] SIF hardware for the IOP's sifman/sifcmd (Kernel/Stubs/SIF.cpp "SIF hardware").
+void PS2IopHostAdapter::sif0Send(std::vector<ps2x::iop::SifChunk> chunks)
+{
+    if (ps2OnIopWorkerThread())
+    {
+        Deferred d;
+        d.chunks = std::move(chunks);
+        m_deferred.push_back(std::move(d));
+        return;
+    }
+    ps2_stubs::sif0Push(&m_runtime, std::move(chunks));
+}
+
+void PS2IopHostAdapter::flushDeferred()
+{
+    if (m_deferred.empty())
+        return;
+    // Moved out first: applying an entry never sends anything back to the IOP, but stay safe against reentry.
+    std::vector<Deferred> pending;
+    pending.swap(m_deferred);
+    for (Deferred &d : pending)
+    {
+        if (d.isReg)
+            ps2_stubs::sifIopSetReg(d.reg, d.value);
+        else
+            ps2_stubs::sif0Push(&m_runtime, std::move(d.chunks));
+    }
+    pending.clear();
+    if (m_deferred.empty())
+        m_deferred.swap(pending); // keep the capacity
+}
+
+uint32_t PS2IopHostAdapter::sifGetReg(uint32_t reg) const
+{
+    return ps2_stubs::sifIopGetReg(reg);
+}
+
+void PS2IopHostAdapter::sifSetReg(uint32_t reg, uint32_t value)
+{
+    if (ps2OnIopWorkerThread())
+    {
+        Deferred d;
+        d.isReg = true;
+        d.reg = reg;
+        d.value = value;
+        m_deferred.push_back(std::move(d));
+        return;
+    }
+    ps2_stubs::sifIopSetReg(reg, value);
+}
+
 bool PS2IopHostAdapter::sendSifCommand(uint32_t commandId,
                                        const void *packet,
                                        size_t packetSize)
 {
+    offWorkerOnly("sendSifCommand");
     uint8_t *const rdram = m_activeRdram
                                ? m_activeRdram
                                : m_runtime.memory().getRDRAM();

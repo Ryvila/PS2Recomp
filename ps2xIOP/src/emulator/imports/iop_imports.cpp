@@ -35,6 +35,31 @@ namespace ps2x::iop::detail
         }
     }
 
+    IopImportLib classifyImportLibrary(std::string_view library) noexcept
+    {
+        static constexpr std::pair<std::string_view, IopImportLib> kNames[] = {
+            {"sysmem", IopImportLib::Sysmem},   {"cdvdman", IopImportLib::Cdvdman}, {"loadcore", IopImportLib::Loadcore},
+            {"thbase", IopImportLib::Thbase},   {"threadman", IopImportLib::Thbase}, {"thsemap", IopImportLib::Thsemap},
+            {"thevent", IopImportLib::Thevent}, {"thmsgbx", IopImportLib::Thmsgbx}, {"thfpool", IopImportLib::Thfpool},
+            {"thvpool", IopImportLib::Thfpool}, {"sifcmd", IopImportLib::Sifcmd},   {"intrman", IopImportLib::Intrman},
+            {"secrman", IopImportLib::Secrman}, {"modload", IopImportLib::Modload}, {"ioman", IopImportLib::Ioman},
+            {"sifman", IopImportLib::Sifman},   {"vblank", IopImportLib::Vblank},   {"timrman", IopImportLib::Timrman},
+            {"dmacman", IopImportLib::Dmacman}, {"stdio", IopImportLib::Stdio},     {"sysclib", IopImportLib::Sysclib},
+            {"heaplib", IopImportLib::Heaplib},
+        };
+        for (const auto &[name, lib] : kNames)
+        {
+            if (name.size() != library.size())
+                continue;
+            bool same = true;
+            for (size_t i = 0; i < name.size() && same; ++i)
+                same = std::tolower(static_cast<unsigned char>(library[i])) == static_cast<unsigned char>(name[i]);
+            if (same)
+                return lib;
+        }
+        return IopImportLib::Other;
+    }
+
     IopImportRegistry::IopImportRegistry(IopMemory &memory) noexcept
         : m_memory(memory)
     {
@@ -42,6 +67,7 @@ namespace ps2x::iop::detail
 
     void IopImportRegistry::reset()
     {
+        ++m_exportGeneration;
         m_libraries.clear();
         m_decodedStubs.clear();
     }
@@ -123,6 +149,8 @@ namespace ps2x::iop::detail
                     static_cast<uint16_t>(delay & 0xFFFFu),
                     m_memory.read16(table + 8u),
                 };
+                call.lib = classifyImportLibrary(call.library);
+                call.stub = physicalPc;
                 if (physicalPc + 8u <= IopMemory::RamSize)
                     m_decodedStubs[physicalPc] = DecodedStub{table, readLibraryName(table), call};
                 return call;
@@ -156,11 +184,13 @@ namespace ps2x::iop::detail
                 return false;
         }
         m_libraries[physical] = std::move(library);
+        ++m_exportGeneration;
         return true;
     }
 
     bool IopImportRegistry::releaseExportTable(uint32_t address)
     {
+        ++m_exportGeneration;
         return m_libraries.erase(IopMemory::physicalAddress(address)) != 0u;
     }
 
@@ -194,6 +224,21 @@ namespace ps2x::iop::detail
         return found->functions[ordinal];
     }
 
+    uint32_t IopImportRegistry::resolveDecoded(const IopImportCall &call) const
+    {
+        const auto cached = m_decodedStubs.find(call.stub);
+        if (cached == m_decodedStubs.end() || cached->second.call.ordinal != call.ordinal ||
+            cached->second.call.version != call.version || cached->second.call.library != call.library)
+            return resolve(call.library, call.ordinal, call.version);
+        DecodedStub &stub = cached->second;
+        if (stub.resolvedGeneration != m_exportGeneration)
+        {
+            stub.resolvedTarget = resolve(call.library, call.ordinal, call.version);
+            stub.resolvedGeneration = m_exportGeneration;
+        }
+        return stub.resolvedTarget;
+    }
+
     int32_t IopImportRegistry::setRebootTimeLibraryHandlingMode(uint32_t address, uint32_t mode)
     {
         constexpr int32_t kLibraryNotFound = -213;
@@ -216,6 +261,7 @@ namespace ps2x::iop::detail
 
     void IopImportRegistry::eraseRange(uint32_t base, uint32_t size)
     {
+        ++m_exportGeneration;
         m_decodedStubs.clear();
         for (auto library = m_libraries.begin(); library != m_libraries.end();)
         {

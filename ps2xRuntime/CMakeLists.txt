@@ -77,18 +77,16 @@ else()
 
     FetchContent_Declare(
         raylib
-        GIT_REPOSITORY "https://github.com/raysan5/raylib.git"
-        GIT_TAG "5.5" # we will migrate to 4.2.0 later, trust me it will be better
-        GIT_PROGRESS TRUE
+        # [legendia] A source archive of the commit tag 5.5 points to, so the build needs no Git.
+        URL https://github.com/raysan5/raylib/archive/c1ab645ca298a2801097931d1079b10ff7eb9df8.zip
     )
     FetchContent_MakeAvailable(raylib)
 
     if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
         FetchContent_Declare(
             imgui
-            GIT_REPOSITORY https://github.com/ocornut/imgui.git
-            GIT_TAG "v1.92.7-docking"
-            GIT_SHALLOW TRUE
+            # [legendia] A source archive of the commit tag v1.92.7-docking points to, so the build needs no Git.
+            URL https://github.com/ocornut/imgui/archive/b1bcb12a624af7509894c8e77dd47416997777fa.zip
         )
         FetchContent_GetProperties(imgui)
 
@@ -109,9 +107,8 @@ else()
 
         FetchContent_Declare(
             rlImGui
-            GIT_REPOSITORY https://github.com/raylib-extras/rlImGui.git
-            GIT_TAG "Raylib_5_5"
-            GIT_SHALLOW TRUE
+            # [legendia] A source archive of the commit tag Raylib_5_5 points to, so the build needs no Git.
+            URL https://github.com/raylib-extras/rlImGui/archive/118221c8a532501a3c2c236b62950877cbefc2b4.zip
         )
         FetchContent_GetProperties(rlImGui)
 
@@ -375,6 +372,10 @@ function(ps2x_stage_ffmpeg_runtime_dlls target_name)
     )
 endfunction()
 
+# [legendia] The game's own code (src/lib/legendia/): data patches, 60 fps logic, frame interpolation, the native
+# screen effects and the PC Settings menu.
+file(GLOB_RECURSE PS2X_LEGENDIA_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/legendia/*.cpp")
+
 add_library(ps2_runtime STATIC
     src/lib/game_overrides.cpp
     src/lib/gs/ps2_gif_arbiter.cpp
@@ -386,6 +387,10 @@ add_library(ps2_runtime STATIC
     src/lib/gs/gs_cpu_backend.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_memory.cpp
+    src/lib/ps2_dma_mirror.cpp
+    src/lib/ps2_vif1_chain.cpp
+    src/lib/ps2_model_items.cpp
+    ${PS2X_LEGENDIA_SOURCES}
     src/lib/ps2_ipu.cpp
     src/lib/ps2_pad.cpp
     src/lib/ps2_rom_device.cpp
@@ -395,6 +400,7 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_core.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
+    src/lib/vu/ps2_vu1_compiled.cpp
     src/lib/games_database.cpp
 )
 
@@ -439,11 +445,13 @@ target_sources(ps2_runtime PRIVATE
     ${KERNEL_SRC_FILES}
 )
 
+# [legendia] allow generated game code to live outside the tool tree
+set(PS2X_RUNNER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/runner" CACHE PATH "Directory with recompiled game .cpp/.h files")
 file(GLOB RUNNER_SRC_FILES CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/*.cpp"
+    "${PS2X_RUNNER_DIR}/*.cpp"
 )
 
-set(RUNNER_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/main.cpp")
+set(RUNNER_MAIN_CPP "${PS2X_RUNNER_DIR}/main.cpp")
 set(ROOT_MAIN_CPP "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
 
 if(EXISTS "${RUNNER_MAIN_CPP}")
@@ -463,6 +471,8 @@ else()
         ${RUNNER_SRC_FILES}
     )
 endif()
+
+target_include_directories(ps2EntryRunner PRIVATE "${PS2X_RUNNER_DIR}")
 
 if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
     set_target_properties(ps2EntryRunner PROPERTIES
@@ -509,6 +519,98 @@ target_include_directories(ps2_runtime PUBLIC
 )
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
+
+# [legendia] docs/plan.md phase 1b: paraLLEl-GS (Vulkan compute GS, LGPLv3+) as a GS backend, PS2X_GS_RENDERER=parallel.
+set(PS2X_PARALLEL_GS_DIR "" CACHE PATH "paraLLEl-GS checkout (tools/parallel-gs); empty builds without it")
+if(PS2X_PARALLEL_GS_DIR AND EXISTS "${PS2X_PARALLEL_GS_DIR}/CMakeLists.txt")
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    set(PARALLEL_GS_STANDALONE ON CACHE BOOL "" FORCE)
+    add_subdirectory(${PS2X_PARALLEL_GS_DIR} parallel-gs EXCLUDE_FROM_ALL)
+    target_sources(ps2_runtime PRIVATE src/lib/gs/gs_parallel_backend.cpp)
+    target_link_libraries(ps2_runtime PRIVATE parallel-gs)
+    target_compile_definitions(ps2_runtime PUBLIC PS2X_HAS_PARALLEL_GS=1)
+
+    # [legendia] docs/plan.md phase 4: the PC renderer (src/lib/gs/pc/) on the same Vulkan device (Granite). Its GLSL
+    # shaders are compiled to SPIR-V headers in src/lib/gs/pc/shaders/spv/, which are kept in the patch, so a build
+    # needs no Vulkan SDK. When glslang is found (the Vulkan SDK) the headers are rebuilt there after a shader change.
+    set(PS2X_PC_SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/spv)
+    file(GLOB PS2X_VULKAN_SDK_BINS "C:/VulkanSDK/*/Bin")
+    find_program(PS2X_GLSLANG glslang HINTS "$ENV{VULKAN_SDK}/Bin" ${PS2X_VULKAN_SDK_BINS})
+    set(PS2X_PC_SHADERS pc_draw.vert pc_draw_pair.vert pc_model.vert pc_model.comp pc_draw.frag pc_vram.comp pc_copy.vert pc_depthcopy.frag pc_stencil.frag pc_load.frag pc_texrgba.comp pc_texmip.comp pc_glyph.comp overlay_icon.frag)
+    set(PS2X_PC_SHADER_HEADERS ${PS2X_PC_SHADER_DIR}/pc_draw_pair_frag.h ${PS2X_PC_SHADER_DIR}/pc_draw_dual_frag.h ${PS2X_PC_SHADER_DIR}/pc_draw_rec_vert.h ${PS2X_PC_SHADER_DIR}/pc_draw_rec_frag.h
+        ${PS2X_PC_SHADER_DIR}/pc_draw_pairrec_vert.h ${PS2X_PC_SHADER_DIR}/pc_draw_pairrec_frag.h
+        ${PS2X_PC_SHADER_DIR}/pc_model_rec_vert.h ${PS2X_PC_SHADER_DIR}/pc_model_pairrec_vert.h)
+    foreach(shader ${PS2X_PC_SHADERS})
+        string(REPLACE "." "_" var ${shader})
+        list(APPEND PS2X_PC_SHADER_HEADERS ${PS2X_PC_SHADER_DIR}/${var}.h)
+    endforeach()
+    if(PS2X_GLSLANG)
+        file(MAKE_DIRECTORY ${PS2X_PC_SHADER_DIR})
+        foreach(shader ${PS2X_PC_SHADERS})
+            string(REPLACE "." "_" var ${shader})
+            set(src ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/${shader})
+            set(out ${PS2X_PC_SHADER_DIR}/${var}.h)
+            add_custom_command(OUTPUT ${out}
+                COMMAND ${PS2X_GLSLANG} -V --target-env vulkan1.1 --vn ${var} -o ${out} ${src}
+                DEPENDS ${src} ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_push.h
+                        ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/gs_addr.h
+                COMMENT "glslang ${shader}")
+        endforeach()
+        # [legendia] pc_draw.frag with the second pass of a multitexture pair (pc/draw/batch.cpp).
+        add_custom_command(OUTPUT ${PS2X_PC_SHADER_DIR}/pc_draw_pair_frag.h
+            COMMAND ${PS2X_GLSLANG} -V --target-env vulkan1.1 -DPS2X_PAIR --vn pc_draw_pair_frag -o ${PS2X_PC_SHADER_DIR}/pc_draw_pair_frag.h ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_draw.frag
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_draw.frag ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_push.h ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/gs_addr.h)
+        # [legendia] pc_draw.frag with two-source blending (colour and alpha of a blended draw in one pass).
+        add_custom_command(OUTPUT ${PS2X_PC_SHADER_DIR}/pc_draw_dual_frag.h
+            COMMAND ${PS2X_GLSLANG} -V --target-env vulkan1.1 -DPS2X_DUAL --vn pc_draw_dual_frag -o ${PS2X_PC_SHADER_DIR}/pc_draw_dual_frag.h ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_draw.frag
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_draw.frag ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_push.h ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/gs_addr.h)
+        # [legendia] pc_draw with draw records (the state per primitive, pc/draw/batch.cpp).
+        foreach(stage vert frag)
+            add_custom_command(OUTPUT ${PS2X_PC_SHADER_DIR}/pc_draw_rec_${stage}.h
+                COMMAND ${PS2X_GLSLANG} -V --target-env vulkan1.1 -DPS2X_REC --vn pc_draw_rec_${stage} -o ${PS2X_PC_SHADER_DIR}/pc_draw_rec_${stage}.h ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_draw.${stage}
+                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_draw.${stage} ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_push.h ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/gs_addr.h)
+        endforeach()
+        # [legendia] ... and with a multitexture pair per record.
+        add_custom_command(OUTPUT ${PS2X_PC_SHADER_DIR}/pc_draw_pairrec_vert.h
+            COMMAND ${PS2X_GLSLANG} -V --target-env vulkan1.1 -DPS2X_REC --vn pc_draw_pairrec_vert -o ${PS2X_PC_SHADER_DIR}/pc_draw_pairrec_vert.h ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_draw_pair.vert
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_draw_pair.vert ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_push.h)
+        add_custom_command(OUTPUT ${PS2X_PC_SHADER_DIR}/pc_draw_pairrec_frag.h
+            COMMAND ${PS2X_GLSLANG} -V --target-env vulkan1.1 -DPS2X_REC -DPS2X_PAIR --vn pc_draw_pairrec_frag -o ${PS2X_PC_SHADER_DIR}/pc_draw_pairrec_frag.h ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_draw.frag
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_draw.frag ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_push.h ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/gs_addr.h)
+        # [legendia] pc_model.vert (the GPU model path) with draw records, and with a block's light pass in the same draw.
+        add_custom_command(OUTPUT ${PS2X_PC_SHADER_DIR}/pc_model_rec_vert.h
+            COMMAND ${PS2X_GLSLANG} -V --target-env vulkan1.1 -DPS2X_REC --vn pc_model_rec_vert -o ${PS2X_PC_SHADER_DIR}/pc_model_rec_vert.h ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_model.vert
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_model.vert ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_push.h)
+        add_custom_command(OUTPUT ${PS2X_PC_SHADER_DIR}/pc_model_pairrec_vert.h
+            COMMAND ${PS2X_GLSLANG} -V --target-env vulkan1.1 -DPS2X_REC -DPS2X_PAIR --vn pc_model_pairrec_vert -o ${PS2X_PC_SHADER_DIR}/pc_model_pairrec_vert.h ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_model.vert
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_model.vert ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/shaders/pc_push.h)
+        add_custom_target(ps2x_pc_shaders DEPENDS ${PS2X_PC_SHADER_HEADERS})
+        add_dependencies(ps2_runtime ps2x_pc_shaders)
+    else()
+        foreach(h ${PS2X_PC_SHADER_HEADERS})
+            if(NOT EXISTS ${h})
+                message(FATAL_ERROR "${h} is missing and glslang (the Vulkan SDK) was not found to build it")
+            endif()
+        endforeach()
+        message(STATUS "glslang not found: the PC renderer uses the compiled shaders in ${PS2X_PC_SHADER_DIR}")
+    endif()
+    file(GLOB_RECURSE PS2X_PC_RENDERER_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/gs/pc/*.cpp")
+    target_sources(ps2_runtime PRIVATE ${PS2X_PC_RENDERER_SOURCES})
+    target_include_directories(ps2_runtime PRIVATE ${PS2X_PC_SHADER_DIR})
+    target_compile_definitions(ps2_runtime PUBLIC PS2X_HAS_PC_RENDERER=1)
+
+    # [legendia] docs/plan.md 1c: the desktop host on SDL3 (window, input; Granite's submodule, zlib licence) so
+    # paraLLEl-GS presents to its own Vulkan swapchain. raylib stays for audio (and on other platforms).
+    if(NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
+        set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+        set(SDL_STATIC ON CACHE BOOL "" FORCE)
+        set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+        add_subdirectory(${PS2X_PARALLEL_GS_DIR}/Granite/third_party/sdl3 sdl3 EXCLUDE_FROM_ALL)
+        target_sources(ps2_runtime PRIVATE src/lib/host/host_sdl3.cpp)
+        target_link_libraries(ps2_runtime PUBLIC SDL3::SDL3-static)
+        target_compile_definitions(ps2_runtime PUBLIC PS2X_HOST_SDL3=1)
+    endif()
+endif()
 target_link_libraries(ps2EntryRunner
     PRIVATE
     ps2_runtime

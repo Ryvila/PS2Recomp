@@ -556,6 +556,8 @@ namespace GSMem
 
     // Page tables of the drawable targets (filled by InitLookupTables).
     extern PixelStorageTraits<C32>::PageLookupTableT PageTableC32;
+    extern PixelStorageTraits<P8>::PageLookupTableT PageTableP8; // [legendia]
+    extern PixelStorageTraits<P4>::PageLookupTableT PageTableP4; // [legendia] (the PC renderer's address tables)
     extern PixelStorageTraits<Z32>::PageLookupTableT PageTableZ32;
     extern PixelStorageTraits<C16>::PageLookupTableT PageTableC16;
     extern PixelStorageTraits<C16S>::PageLookupTableT PageTableC16S;

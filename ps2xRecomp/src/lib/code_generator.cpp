@@ -275,6 +275,20 @@ namespace ps2recomp
         const std::vector<Instruction> &instructions,
         const bool &useHeaders)
     {
+        m_vu0FlagsLive = false;
+        for (const Instruction &inst : instructions)
+        {
+            if (inst.opcode == OPCODE_COP2 &&
+                ((inst.rs == COP2_CFC2 && (inst.rd == VU0_CR_STATUS || inst.rd == VU0_CR_MAC)) ||
+                 (inst.rs == COP2_CTC2 && inst.rd == VU0_CR_STATUS)))
+            {
+                m_vu0FlagsLive = true;
+                break;
+            }
+        }
+        m_hostFloat = false;
+        for (const auto &range : m_hostFloatRanges)
+            m_hostFloat = m_hostFloat || (function.start >= range.first && function.start < range.second);
         FunctionEmitter emitter(*this);
         return emitter.emit(function, instructions, useHeaders);
     }

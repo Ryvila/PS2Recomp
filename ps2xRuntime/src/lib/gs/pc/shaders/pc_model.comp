@@ -1,0 +1,371 @@
+#version 450
+// [legendia] The GPU model path (gs/pc/model/model_draw.h): the game's VU1 model program, written from its reading as
+// plain code (gs/pc/model/model_program_ref.h, which is checked against VU1 itself). Each vertex of each model
+// instance (one pass of one model block, or a base pass with its light pass) is worked out here once: its position as
+// XYZ2 takes it, whether it is outside the program's limits, and its S, T, Q and colour in the instance's pass (and
+// in its second pass). pc_model.vert then draws the triangles from these vertices.
+//
+// The meshes stay on the GPU in model space (ModelMesh, six qwords a vertex as the game's block holds them), with each
+// block's rows (ModelRows: its constants and matrices, the setup's registers, the lights, the bones).
+layout(local_size_x = 64) in;
+
+// A job (ModelJob, gs/pc/common.h), twelve words: 0 the first word of its vertices in Out, 2 bits (as pc_model.vert's
+// inA.z), 1 the batch's first row, 9 the mesh's first word, 10 the block's record (Renderer::modelPutRows: x its
+// constant rows, y its matrix' rows, or two rows with its eight matrices' after it, all counted from the batch's first).
+layout(set = 0, binding = 0, std430) readonly buffer ModelJobs { uint job[]; };
+layout(set = 0, binding = 1, std430) readonly buffer ModelMesh { uint mesh[]; };
+layout(set = 0, binding = 2, std430) readonly buffer ModelRows { uvec4 rows[]; };
+// A vertex out, twelve words: X, Y, Z (1/16 units), flags (1 outside the limits, 2 the mesh's ADC bit), S, T, Q, the
+// colour's bytes, and the second pass' S, T, Q and colour.
+layout(set = 0, binding = 3, std430) writeonly buffer ModelOut { uint outw[]; };
+layout(push_constant, std430) uniform Push
+{
+    uint first; // the first job
+    uint count; // jobs
+} pcm;
+
+const uint kJobWords = 12u, kOutWords = 12u, kMaxVerts = 24u;
+
+// The rows (model_draw.h Row).
+const uint kRowBlock = 0u;   // the block's qwords 0x1ED.. : +0 c21 (the light pass's coordinate scale, the alpha
+                             // scale), +1 the light pass's colour, +2 c17, +3 uv and depth
+                             // offsets, +5 the colour scale, +7..+10 the matrix, +11..+13 the normal matrix
+const uint kRowColMax = 14u;
+const uint kRowLimit = 15u;
+
+const uint kVertexWords = 24u;
+
+uint gRow; // the block's first row (its constants)
+uint gN;   // the block's vertices
+uint gBatch, gMat; // the batch's first row; the matrix' first row, or the first of the two with the bones'
+vec4 rowF(uint r) { return uintBitsToFloat(rows[gRow + r]); }
+uint signBit(float v) { return floatBitsToUint(v) >> 31; }
+
+// VU1 rounds every result toward zero; a GPU rounds to nearest. The last bit matters: a vertex on the model's centre
+// line lands on exactly 2048 pixels when rounded to nearest and a hair under it toward zero, 1/16 pixel apart in XYZ2,
+// and a block drawn here would not meet one drawn from VU1's packet. So each product, sum and quotient is the
+// rounded-to-nearest one stepped back by one unit when it went away from zero, which its exact error tells (Dekker's
+// product and Knuth's sum: only correctly rounded +, -, * are needed, as Vulkan requires of them).
+// Each vertex is worked out once (here, not once per corner of each triangle), so this costs little: the heaviest
+// battle's vertices take 0.18 ms of GPU time per vsync, against 0.12 ms with the GPU's own rounding.
+vec4 towardZero(vec4 r, vec4 err)
+{
+    ivec4 away = ivec4(notEqual(err, vec4(0.0))) & ivec4(notEqual(lessThan(err, vec4(0.0)), lessThan(r, vec4(0.0)))) &
+                 ivec4(notEqual(r, vec4(0.0))) & ivec4(not(isinf(r)));
+    return intBitsToFloat(floatBitsToInt(r) - away);
+}
+void exactProduct(vec4 a, vec4 b, out vec4 r, out vec4 err)
+{
+    precise vec4 p = a * b;
+    precise vec4 ca = a * 4097.0, cb = b * 4097.0;
+    precise vec4 ta = ca - a, tb = cb - b;
+    precise vec4 ah = ca - ta, bh = cb - tb;
+    precise vec4 al = a - ah, bl = b - bh;
+    precise vec4 e = ah * bh - p;
+    e = e + ah * bl;
+    e = e + al * bh;
+    e = e + al * bl;
+    r = p;
+    err = e;
+}
+vec4 mulz(vec4 a, vec4 b)
+{
+    vec4 r, err;
+    exactProduct(a, b, r, err);
+    return towardZero(r, err);
+}
+vec4 addz(vec4 a, vec4 b)
+{
+    precise vec4 r = a + b;
+    precise vec4 bv = r - a;
+    precise vec4 av = r - bv;
+    precise vec4 eb = b - bv;
+    precise vec4 ea = a - av;
+    precise vec4 err = ea + eb;
+    return towardZero(r, err);
+}
+vec4 mulz(vec4 a, float b) { return mulz(a, vec4(b)); }
+vec3 mulz(vec3 a, vec3 b) { return mulz(vec4(a, 0.0), vec4(b, 0.0)).xyz; }
+vec3 mulz(vec3 a, float b) { return mulz(vec4(a, 0.0), vec4(b)).xyz; }
+vec2 mulz(vec2 a, vec2 b) { return mulz(vec4(a, 0.0, 0.0), vec4(b, 0.0, 0.0)).xy; }
+vec2 mulz(vec2 a, float b) { return mulz(vec4(a, 0.0, 0.0), vec4(b)).xy; }
+float mulz(float a, float b) { return mulz(vec4(a), vec4(b)).x; }
+vec3 addz(vec3 a, vec3 b) { return addz(vec4(a, 0.0), vec4(b, 0.0)).xyz; }
+vec2 addz(vec2 a, vec2 b) { return addz(vec4(a, 0.0, 0.0), vec4(b, 0.0, 0.0)).xy; }
+float addz(float a, float b) { return addz(vec4(a), vec4(b)).x; }
+vec4 subz(vec4 a, vec4 b) { return addz(a, -b); }
+vec2 subz(vec2 a, vec2 b) { return addz(a, -b); }
+float subz(float a, float b) { return addz(a, -b); }
+// 1 / w toward zero: the largest magnitude whose product with w does not pass 1 (a GPU's quotient may be a few units
+// off either way).
+float residualSign(float q, float w)
+{
+    vec4 r, err;
+    exactProduct(vec4(q), vec4(w), r, err);
+    precise float d = 1.0 - r.x; // (exact: the product is next to 1)
+    d = d - err.x;
+    return d;
+}
+float recipz(float w)
+{
+    precise float q = 1.0 / w;
+    if (w == 0.0 || isinf(q) || isnan(q) || q == 0.0)
+        return q;
+    for (int i = 0; i < 4; ++i)
+        if (residualSign(q, w) < 0.0)
+            q = intBitsToFloat(floatBitsToInt(q) - 1);
+    for (int i = 0; i < 4; ++i)
+    {
+        float up = intBitsToFloat(floatBitsToInt(q) + 1);
+        if (residualSign(up, w) >= 0.0)
+            q = up;
+    }
+    return q;
+}
+
+// FTOI: toward zero, saturating.
+ivec4 ftoi(vec4 v) { return ivec4(clamp(v, vec4(-2147483648.0), vec4(2147483520.0))); }
+
+// Variants (model_draw.h Variant).
+const uint kUnlit = 0u, kSkinnedLight = 1u, kLight = 2u, kSkinnedLit = 3u, kLit = 4u, kFull = 5u, kFullSkinned = 6u;
+bool isSkinned(uint variant) { return variant == kSkinnedLight || variant == kSkinnedLit || variant == kFullSkinned; }
+const uint kRowLight = 20u;  // +0..+2 the light directions, +3..+5 the light colours, +6 the ambient
+const uint kRowConst = 27u; // a pass of positions alone: its colour
+const uint kRowBone = 28u;   // the block's qwords 0..0x37: seven rows a bone (four position rows, three normal rows)
+
+struct Tv
+{
+    ivec3 xyz;    // X, Y, Z in 1/16 units as XYZ2 takes them
+    float q;      // 1 / w
+    bool outside; // outside the program's limits
+    vec3 nv;      // the normal through the normal matrix (the lit variants)
+    vec2 sxy;     // x, y after the division
+    float w;      // w before it
+};
+
+// A bone's row; a matrix outside the block (the index the game uses for "none", with weight 0) reads as zero.
+vec4 boneRow(uint idx, uint r)
+{
+    uint i = idx + r;
+    if (i >= 56u)
+        return vec4(0.0);
+    uint m = rows[gMat + i / 28u][(i / 7u) & 3u];
+    return m == 0xFFFFFFFFu ? vec4(0.0) : uintBitsToFloat(rows[gBatch + m + i % 7u]);
+}
+// The block's own matrix: rows 0..3, its normal matrix 4..6.
+vec4 matF(uint r) { return uintBitsToFloat(rows[gMat + r]); }
+
+// A vertex through the block's matrix or its bones, one rounded step at a time as MULA / MADDA / MADD do (the order of
+// the sums is each variant's own). first: the block's first vertex.
+Tv transformVertex(uint vb, uint variant, bool first)
+{
+    Tv t;
+    vec3 pos = uintBitsToFloat(uvec3(mesh[vb], mesh[vb + 1u], mesh[vb + 2u]));
+    vec3 nrm = uintBitsToFloat(uvec3(mesh[vb + 4u], mesh[vb + 5u], mesh[vb + 6u]));
+    vec4 p;
+    vec4 nv = vec4(0.0);
+    if (isSkinned(variant))
+    {
+        vec4 w = uintBitsToFloat(uvec4(mesh[vb + 16u], mesh[vb + 17u], mesh[vb + 18u], mesh[vb + 19u]));
+        uvec4 idx = uvec4(mesh[vb + 20u], mesh[vb + 21u], mesh[vb + 22u], mesh[vb + 23u]) & 0xFFFFu;
+        // (as the program tests them: the fourth index first, then the third)
+        uint bones = idx.w != 0x6F9u ? (idx.z != 0x6F9u ? 4u : 2u) : 3u;
+        p = vec4(0.0);
+        for (uint b = 0u; b < bones; ++b)
+        {
+            vec3 pw = mulz(pos, w[b]);
+            vec3 nw = mulz(nrm, w[b]);
+            vec4 t0 = mulz(boneRow(idx[b], 0u), pw.x);
+            vec4 n0 = mulz(boneRow(idx[b], 4u), nw.x);
+            if (b == 0u)
+            {
+                p = t0;
+                nv = n0;
+            }
+            else
+            {
+                p = addz(p, t0);
+                nv = addz(nv, n0);
+            }
+            p = addz(p, mulz(boneRow(idx[b], 1u), pw.y));
+            p = addz(p, mulz(boneRow(idx[b], 2u), pw.z));
+            p = addz(p, mulz(boneRow(idx[b], 3u), w[b]));
+            nv = addz(nv, mulz(boneRow(idx[b], 5u), nw.y));
+            nv = addz(nv, mulz(boneRow(idx[b], 6u), nw.z));
+        }
+    }
+    else
+    {
+        if (variant != kUnlit && variant != kFull && !first) // (0xD38 and 0xAE0 add the translation first, but for the first vertex)
+        {
+            p = addz(matF(3u), mulz(matF(0u), pos.x));
+            p = addz(p, mulz(matF(1u), pos.y));
+            p = addz(p, mulz(matF(2u), pos.z));
+        }
+        else
+        {
+            p = mulz(matF(0u), pos.x);
+            p = addz(p, mulz(matF(1u), pos.y));
+            p = addz(p, mulz(matF(2u), pos.z));
+            p = addz(p, matF(3u));
+        }
+        if (variant != kUnlit)
+        {
+            nv = mulz(matF(4u), nrm.x);
+            nv = addz(nv, mulz(matF(5u), nrm.y));
+            nv = addz(nv, mulz(matF(6u), nrm.z));
+        }
+    }
+    float qq = recipz(p.w);
+    vec3 s = mulz(p.xyz, qq);
+    if (variant == kFullSkinned) // (0x4B0 adds the depth offset before the limits, 0x1F0 and 0xAE0 after)
+        s.z = addz(s.z, rowF(kRowBlock + 3u).w);
+    vec3 lim = rowF(kRowLimit).xyz;
+    precise vec3 over = lim - s;
+    precise float behind = p.w - 1.0;
+    t.outside = (signBit(s.x) | signBit(s.y) | signBit(s.z) | signBit(behind) | signBit(over.x) | signBit(over.y) | signBit(over.z)) != 0u;
+    if (variant == kLit || variant == kFull) // (the depth offset after the limits)
+        s.z = addz(s.z, rowF(kRowBlock + 3u).w);
+    t.xyz = ftoi(vec4(s * 16.0, 0.0)).xyz;
+    t.q = qq;
+    t.nv = nv.xyz;
+    t.sxy = s.xy;
+    t.w = p.w;
+    return t;
+}
+
+// A vertex's S, T, Q and colour (four bytes) in a pass.
+uint packBytes(uvec4 c) { return (c.x & 255u) | ((c.y & 255u) << 8) | ((c.z & 255u) << 16) | ((c.w & 255u) << 24); }
+void attributes(uint vb, uint variant, uint pass, bool lit, Tv t, out vec3 stq, out uint color)
+{
+    vec4 c21 = rowF(kRowBlock + 0u);
+    if (pass == 4u)
+    {
+        // the pass at 0x1AD0 (header bit 4): texel coordinates from the screen position as XYZ2 holds it and the
+        // light pass's pair, limited to the picture's copy; the colour the packet's register writes set. The
+        // program also adds the last qword its vertex loop loaded ahead: the colour qword after the last vertex
+        // (integers, nothing as floats), or with 24 vertices the block's third row.
+        vec2 p1 = vec2(t.xyz.xy) / 16.0;
+        vec2 l2 = mulz(c21.xy, addz(t.nv.xy, vec2(1.0)));
+        l2 = addz(l2, l2);
+        p1 = subz(p1, rowF(16u).xy);
+        l2 = subz(l2, vec2(1.0));
+        if (gN == 24u)
+            p1 = addz(p1, rowF(kRowBlock + 2u).xy);
+        l2 = mulz(l2, rowF(kRowBlock + 3u).z);
+        p1 = addz(p1, vec2(255.0, 223.0));
+        p1 = subz(p1, l2);
+        p1 = min(max(p1, vec2(0.0)), vec2(510.0, 446.0));
+        stq = vec3(vec2(ftoi(vec4(p1 * 16.0, 0.0, 0.0)).xy) / 16.0, 1.0);
+        color = packBytes(rows[gRow + kRowConst]);
+        return;
+    }
+    if (pass == 3u)
+    {
+        // positions alone: untextured, the colour the packet's register writes set
+        stq = vec3(0.0, 0.0, 1.0);
+        color = packBytes(rows[gRow + kRowConst]);
+        return;
+    }
+    if (pass == 2u)
+    {
+        // the full variants' other second pass: coordinates from the screen position and the normal
+        vec4 c17 = rowF(kRowBlock + 2u), c23 = rowF(16u), c18 = rowF(17u), c16 = rowF(18u), c15 = rowF(19u);
+        bool sk = variant == kFullSkinned;
+        float w5 = sk ? mulz(t.w, c17.w) : mulz(c17.w, t.q);
+        if (!(w5 > c16.x))
+            w5 = c16.x;
+        if (w5 > c16.y)
+            w5 = c16.y;
+        vec2 tt = subz(t.sxy, c23.xy);
+        tt = mulz(tt, c18.xy);
+        tt = mulz(tt, w5);
+        tt = subz(tt, c17.xy);
+        vec2 e = sk ? mulz(abs(t.nv.xy), c15.xy) : mulz(mulz(t.nv.xy, t.nv.xy), c15.xy);
+        vec2 st5 = addz(tt, e);
+        stq = vec3(st5, 1.0);
+        color = packBytes(rows[gRow + kRowBlock + 1u]);
+        return;
+    }
+    if (pass == 1u)
+    {
+        // the light pass: coordinates from the normal, the block's constant colour
+        vec2 st = mulz(c21.xy, addz(t.nv.xy, vec2(1.0)));
+        stq = vec3(st, 1.0);
+        color = packBytes(rows[gRow + kRowBlock + 1u]);
+        return;
+    }
+    vec2 uv = uintBitsToFloat(uvec2(mesh[vb + 12u], mesh[vb + 13u]));
+    vec2 st = mulz(addz(uv, rowF(kRowBlock + 3u).xy), t.q);
+    stq = vec3(st, t.q == 0.0 ? 1.0 : t.q); // (the GS takes a Q of 0 as 1)
+    vec4 colMax = rowF(kRowColMax);
+    vec4 col = mulz(vec4(ivec4(mesh[vb + 8u], mesh[vb + 9u], mesh[vb + 10u], mesh[vb + 11u])), rowF(kRowBlock + 5u));
+    col.a = mulz(col.a, c21.w);
+    if (lit)
+    {
+        // three directional lights: each direction's dot with the normal, clamped to 0..max, through the light
+        // colours with the ambient (first in the skinned variants, last in the others), times the vertex colour
+        vec4 l = mulz(rowF(kRowLight + 0u), t.nv.x);
+        l = addz(l, mulz(rowF(kRowLight + 1u), t.nv.y));
+        l = addz(l, mulz(rowF(kRowLight + 2u), t.nv.z));
+        l.xyz = min(max(l.xyz, vec3(0.0)), colMax.xyz);
+        vec4 a;
+        if (variant == kSkinnedLight || variant == kSkinnedLit)
+        {
+            a = addz(rowF(kRowLight + 6u), mulz(rowF(kRowLight + 3u), l.x));
+            a = addz(a, mulz(rowF(kRowLight + 4u), l.y));
+            a = addz(a, mulz(rowF(kRowLight + 5u), l.z));
+        }
+        else
+        {
+            a = mulz(rowF(kRowLight + 3u), l.x);
+            a = addz(a, mulz(rowF(kRowLight + 4u), l.y));
+            a = addz(a, mulz(rowF(kRowLight + 5u), l.z));
+            a = addz(a, rowF(kRowLight + 6u));
+        }
+        col.rgb = mulz(a.rgb, col.rgb);
+    }
+    col = min(col, colMax);
+    color = packBytes(uvec4(ftoi(col)));
+}
+
+void main()
+{
+    uint id = gl_GlobalInvocationID.x;
+    uint j = id / kMaxVerts, v = id - j * kMaxVerts;
+    if (j >= pcm.count)
+        return;
+    uint jb = (pcm.first + j) * kJobWords;
+    uint bits = job[jb + 2u];
+    if (v >= (bits & 31u))
+        return;
+    gBatch = job[jb + 1u];
+    uvec4 rec = rows[job[jb + 10u]];
+    gRow = gBatch + rec.x;
+    uint vb = job[jb + 9u] + v * kVertexWords;
+    uint ob = job[jb] + v * kOutWords;
+    uint variant = (bits >> 5) & 7u, pass = ((bits >> 8) & 3u) | ((bits >> 28) & 4u);
+    gN = bits & 31u;
+    gMat = isSkinned(variant) ? job[jb + 10u] + 1u : gBatch + rec.y;
+    bool lit = variant >= kFull ? (bits & 0x4000000u) != 0u : variant != kUnlit;
+    Tv t = transformVertex(vb, variant, v == 0u);
+    vec3 stq;
+    uint color;
+    attributes(vb, variant, pass, lit, t, stq, color);
+    vec3 stqA = vec3(0.0, 0.0, 1.0);
+    uint colorA = 0u;
+    if ((bits & 0x1000000u) != 0u) // (with its second pass in the same draw)
+        attributes(vb, variant, (bits >> 28) & 3u, lit, t, stqA, colorA);
+    outw[ob] = uint(t.xyz.x);
+    outw[ob + 1u] = uint(t.xyz.y);
+    outw[ob + 2u] = uint(t.xyz.z);
+    outw[ob + 3u] = (t.outside ? 1u : 0u) | ((mesh[vb + 3u] & 0x8000u) != 0u ? 2u : 0u);
+    outw[ob + 4u] = floatBitsToUint(stq.x);
+    outw[ob + 5u] = floatBitsToUint(stq.y);
+    outw[ob + 6u] = floatBitsToUint(stq.z);
+    outw[ob + 7u] = color;
+    outw[ob + 8u] = floatBitsToUint(stqA.x);
+    outw[ob + 9u] = floatBitsToUint(stqA.y);
+    outw[ob + 10u] = floatBitsToUint(stqA.z);
+    outw[ob + 11u] = colorA;
+}

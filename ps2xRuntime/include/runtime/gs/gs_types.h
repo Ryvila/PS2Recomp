@@ -117,6 +117,21 @@ struct GSVertex
     uint8_t fog = 0;
 };
 
+// [legendia] A primitive's geometry for the PC renderer (GSRasterBackend::SeriesGeometry): the window pixels it can
+// cover, [box0, box2) x [box1, box3) within the scissor (empty: nothing drawn), and the texels it reads (texBox, valid
+// with kTexBox; CLAMP and in-range REPEAT, and for sprites the region modes). texBox may hold a texel of margin
+// around what the GS reads (the sampling points of a scaled image). texExact (kTexExact; FST sprites with a region
+// mode): the texels the GS itself reads, without the margin.
+struct GSPrimGeom
+{
+    static constexpr uint32_t kTexBox = 1u;
+    static constexpr uint32_t kTexExact = 2u;
+    int32_t box[4];
+    int32_t texBox[4];
+    uint32_t flags;
+    int16_t texExact[4];
+};
+
 struct GSFrameReg
 {
     uint32_t fbp = 0;
@@ -254,6 +269,8 @@ struct GSPrimitiveBatch
     std::array<GSVertex, 3> vertices{};
     uint8_t vertexCount = 0;
     GSDrawState state{};
+    // [legendia] The frontend's draw-state generation: the same value means the same state (0: unknown).
+    uint64_t stateGen = 0;
 };
 
 struct GSTransferCommand

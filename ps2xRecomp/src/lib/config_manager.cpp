@@ -104,6 +104,47 @@ namespace ps2recomp
                 config.skipFunctions = toml::find<std::vector<std::string>>(data, "skip");
             }
 
+            if (data.contains("general") && data.at("general").is_table())
+            {
+                const auto &generalTable = toml::find(data, "general");
+                if (generalTable.contains("function_hooks") && generalTable.at("function_hooks").is_array())
+                {
+                    for (const auto &hook : generalTable.at("function_hooks").as_array())
+                    {
+                        if (hook.is_string())
+                            config.functionHooks.push_back(static_cast<uint32_t>(std::stoul(hook.as_string(), nullptr, 0)));
+                        else if (hook.is_integer())
+                            config.functionHooks.push_back(static_cast<uint32_t>(hook.as_integer()));
+                    }
+                }
+                if (generalTable.contains("host_float_functions") && generalTable.at("host_float_functions").is_array())
+                {
+                    for (const auto &range : generalTable.at("host_float_functions").as_array())
+                    {
+                        if (!range.is_string())
+                            continue;
+                        const std::string text = range.as_string();
+                        const size_t dash = text.find('-');
+                        if (dash == std::string::npos)
+                            continue;
+                        const uint32_t first = static_cast<uint32_t>(std::stoul(text.substr(0, dash), nullptr, 0));
+                        const uint32_t end = static_cast<uint32_t>(std::stoul(text.substr(dash + 1), nullptr, 0));
+                        if (end > first)
+                            config.hostFloatRanges.emplace_back(first, end);
+                    }
+                }
+                if (generalTable.contains("game_hooks") && generalTable.at("game_hooks").is_array())
+                {
+                    for (const auto &hook : generalTable.at("game_hooks").as_array())
+                    {
+                        if (hook.is_string())
+                            config.gameHooks.push_back(static_cast<uint32_t>(std::stoul(hook.as_string(), nullptr, 0)));
+                        else if (hook.is_integer())
+                            config.gameHooks.push_back(static_cast<uint32_t>(hook.as_integer()));
+                    }
+                }
+            }
+
             if (data.contains("patches") && data.at("patches").is_table())
             {
                 const auto &patches = toml::find(data, "patches");

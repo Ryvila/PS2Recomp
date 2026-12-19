@@ -29,6 +29,21 @@
 #endif
 #include <ThreadNaming.h>
 
+// [legendia] What a syscall costs in the BIOS kernel (SCPH-70012), measured by running the kernel's own code with
+// PCSX2's interpreter cycle model (scripts/analysis/kernel_cycles.py), in the thread state of the town square. The syscall
+// thunk already charges the 66-cycle dispatch path (exception vector, dispatcher, ERET), so this adds the rest.
+// Syscalls that end in the kernel scheduler add its ready-queue scan (EeScheduler::kernelSchedulerScanCycles).
+inline void chargeBiosSyscall(PS2Runtime *runtime, uint32_t biosCycles) noexcept
+{
+    if (runtime && biosCycles > 66u)
+        runtime->eeChargeCycles(biosCycles - 66u);
+}
+inline void chargeBiosScheduler(PS2Runtime *runtime) noexcept
+{
+    if (runtime)
+        runtime->eeChargeCycles(runtime->eeScheduler().kernelSchedulerScanCycles());
+}
+
 std::string translatePs2Path(const char *ps2Path);
 
 #include "Helpers/Path.h"

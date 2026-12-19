@@ -5,7 +5,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <vector>
 #include <string_view>
 
 namespace ps2x::iop
@@ -59,6 +61,13 @@ namespace ps2x::iop
         virtual ~IopHost() = default;
 
         virtual bool readGuest(uint32_t address, void *destination, size_t size) const = 0;
+        // [legendia] Whether [address, address + size) is guest memory, without reading it (the IOP may run on its
+        // own thread while the EE writes there).
+        virtual bool guestRangeValid(uint32_t address, size_t size) const
+        {
+            std::vector<uint8_t> scratch(size);
+            return readGuest(address, scratch.data(), size);
+        }
         virtual bool writeGuest(uint32_t address, const void *source, size_t size) = 0;
         virtual bool zeroGuest(uint32_t address, size_t size) = 0;
         virtual bool normalizeGuestAddress(uint32_t address, uint32_t &normalized) const = 0;
@@ -137,6 +146,23 @@ namespace ps2x::iop
             return false;
         }
 
+        // [legendia] SIF hardware as the IOP sees it. sif0Send queues IOP -> EE DMA entries (delivered in order
+        // while the EE's SIF0 channel is armed). Registers: 1 MSCOM, 2 SMCOM, 3 MSFLAG (an IOP write clears bits),
+        // 4 SMFLAG (an IOP write sets bits).
+        virtual void sif0Send(std::vector<SifChunk> chunks)
+        {
+            (void)chunks;
+        }
+        virtual uint32_t sifGetReg(uint32_t reg) const
+        {
+            (void)reg;
+            return 0u;
+        }
+        virtual void sifSetReg(uint32_t reg, uint32_t value)
+        {
+            (void)reg;
+            (void)value;
+        }
         virtual void log(LogLevel level, std::string_view message) = 0;
     };
 }

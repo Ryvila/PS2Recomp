@@ -56,23 +56,68 @@ void register_ps2_audio_stream_tests()
             t.Equals(ring.pop(out.data(), 2u), size_t{0}, "a trickle after an underrun must wait for the prebuffer");
         });
 
-        tc.Run("a queue far above its target plays faster, far below it slower, and near it unchanged", [](TestCase &t)
+        tc.Run("a queue held far above its target glides to 5% faster, far below to slower, and near it stays unchanged", [](TestCase &t)
         {
-            Spu2FrameRing ring(4096u, 8u, 4096u, 64u);
-            const std::vector<int16_t> frames = rampFrames(256u, 0);
-            ring.push(frames.data(), 256u);
-            std::vector<int16_t> out(200u);
-            t.Equals(ring.pop(out.data(), 100u), size_t{100}, "the callback is always filled");
-            const size_t afterFast = ring.available();
-            t.IsTrue(afterFast >= 150u && afterFast <= 152u, "a queue four times the target is consumed 5% faster than it plays");
-            t.IsTrue(out[0] == 0 && out[2] > out[0] && out[198] > out[2], "faster playback keeps the ramp monotonic");
+            // [legendia] The rate follows the fill level averaged over ~0.3 s and changes by at most 2% per second
+            // (ps2_audio_stream.cpp, pop): a long or short queue moves it gradually, not at the next callback.
+            // Target 64 frames stands for 0.1 s, so 640 frames are one second here.
+            int16_t next = 0;
+            auto feed = [&](Spu2FrameRing &r, size_t level)
+            {
+                const size_t have = r.available();
+                if (have >= level)
+                    return;
+                const std::vector<int16_t> more = rampFrames(level - have, next);
+                next = static_cast<int16_t>(next + static_cast<int16_t>(level - have));
+                r.push(more.data(), level - have);
+            };
+            auto consumedBy = [](Spu2FrameRing &r, std::vector<int16_t> &out, size_t frames)
+            {
+                const size_t before = r.available();
+                r.pop(out.data(), frames);
+                return before - r.available();
+            };
 
-            Spu2FrameRing low(4096u, 8u, 4096u, 64u);
-            low.push(frames.data(), 40u);
-            t.Equals(low.pop(out.data(), 32u), size_t{32}, "the callback is filled from a short queue");
-            t.Equals(low.available(), size_t{9}, "a queue below the target is stretched: 32 frames out, 31 consumed");
+            Spu2FrameRing fast(8192u, 8u, 8192u, 64u);
+            std::vector<int16_t> out(400u);
+            feed(fast, 256u);
+            const size_t first = consumedBy(fast, out, 100u);
+            t.IsTrue(first >= 100u && first <= 101u, "one callback moves the rate by at most 2% per second (0.3% here)");
+            for (int i = 0; i < 30; ++i)
+            {
+                feed(fast, 256u);
+                consumedBy(fast, out, 100u);
+            }
+            size_t sum = 0u;
+            bool monotonic = true;
+            for (int i = 0; i < 10; ++i)
+            {
+                feed(fast, 256u);
+                sum += consumedBy(fast, out, 100u);
+                for (size_t k = 1; k < 100u; ++k)
+                    monotonic = monotonic && out[k * 2u] > out[(k - 1u) * 2u];
+            }
+            t.IsTrue(sum >= 1048u && sum <= 1052u, "a queue held at four times the target is consumed 5% faster");
+            t.IsTrue(monotonic, "faster playback keeps the ramp monotonic");
+
+            Spu2FrameRing slow(8192u, 8u, 8192u, 64u);
+            next = 0;
+            for (int i = 0; i < 100; ++i)
+            {
+                feed(slow, 32u);
+                consumedBy(slow, out, 16u);
+            }
+            sum = 0u;
+            for (int i = 0; i < 20; ++i)
+            {
+                feed(slow, 32u);
+                sum += consumedBy(slow, out, 16u);
+            }
+            // Half the target: 0.4 past the dead band of the 0.9 range: 1 - 0.4 / 0.9 * 5% = 0.9778.
+            t.IsTrue(sum >= 311u && sum <= 315u, "a queue held at half the target is stretched by 2.2%");
 
             Spu2FrameRing near(4096u, 8u, 4096u, 64u);
+            const std::vector<int16_t> frames = rampFrames(66u, 0);
             near.push(frames.data(), 66u);
             t.Equals(near.pop(out.data(), 16u), size_t{16}, "playback starts");
             t.Equals(out[30], int16_t{15}, "within the dead band samples pass through untouched");

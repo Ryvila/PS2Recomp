@@ -46,6 +46,12 @@ public:
                                       uint8_t *rdram = nullptr);
 
     bool readGuest(uint32_t address, void *destination, size_t size) const override;
+    bool guestRangeValid(uint32_t address, size_t size) const override;
+    // [legendia] The IOP on its own thread (PS2Runtime::IopWorker): what it sends to the EE side while a quantum runs
+    // there (SIF0 entries, SIF register writes) is kept here in order and applied on the EE thread at the next sync
+    // point (flushDeferred). Calls that would touch EE state directly from that thread (the HLE paths: guest memory,
+    // memory card, audio commands, guest calls) are counted and reported (offWorkerOnly).
+    void flushDeferred();
     bool writeGuest(uint32_t address, const void *source, size_t size) override;
     bool zeroGuest(uint32_t address, size_t size) override;
     bool normalizeGuestAddress(uint32_t address, uint32_t &normalized) const override;
@@ -62,6 +68,9 @@ public:
                       ps2x::iop::GuestBuffer send,
                       ps2x::iop::GuestBuffer receive) override;
     void audioOutput(const int16_t *samples, size_t frames) override;
+    void sif0Send(std::vector<ps2x::iop::SifChunk> chunks) override;
+    uint32_t sifGetReg(uint32_t reg) const override;
+    void sifSetReg(uint32_t reg, uint32_t value) override;
 
     std::string hostPath(ps2x::iop::HostPathKind kind) const override;
     std::string translateGuestPath(std::string_view path) const override;
@@ -92,6 +101,15 @@ private:
     friend class CallScope;
 
     bool guestRange(uint32_t address, size_t size, uint8_t *&begin) const;
+    void offWorkerOnly(const char *what) const;
+
+    struct Deferred
+    {
+        bool isReg = false;
+        uint32_t reg = 0u, value = 0u;
+        std::vector<ps2x::iop::SifChunk> chunks;
+    };
+    std::vector<Deferred> m_deferred;
 
     PS2Runtime &m_runtime;
     std::recursive_mutex m_callMutex;

@@ -186,6 +186,18 @@ namespace ps2recomp
         bool patchCache = true;
         std::vector<std::string> skipFunctions;
         std::unordered_map<uint32_t, std::string> patches;
+        // [legendia] [general] game_hooks: instruction addresses after which the generated code calls
+        // legendiaGameHook(address, ...) in the runtime (optional game patches that adjust a register, e.g. 16:9).
+        std::vector<uint32_t> gameHooks;
+        // [legendia] [general] host_float_functions: address ranges "0xSTART-0xEND" of game functions whose VU0
+        // macro-mode arithmetic is PC arithmetic (ps2_host_float.h) instead of the exact PS2 model. Only for functions
+        // whose results are shown not to reach the game's logic (recomp/legendia_ext.toml gives the reason for each).
+        // A range also covers the entry_ functions that start inside it.
+        std::vector<std::pair<uint32_t, uint32_t>> hostFloatRanges;
+        // [legendia] [general] function_hooks: function start addresses where the generated code calls
+        // legendiaGameHook(0x80000000 | start, ...) before the first instruction; the hook takes the call over by
+        // setting ctx->pc to the return address (the function then returns at once), else the function runs.
+        std::vector<uint32_t> functionHooks;
         std::vector<std::string> stubImplementations;
         std::vector<std::string> entryPointHints;
         std::unordered_map<uint32_t, uint32_t> mmioByInstructionAddress;

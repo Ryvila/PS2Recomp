@@ -17,6 +17,7 @@ struct GifArbiterPacket
     GifPathId pathId;
     bool path2DirectHl = false;
     bool path3Image = false;
+    uint8_t target = 0; // [legendia] legendia_interp::Target when submitted
     std::vector<uint8_t> data;
 };
 
@@ -34,12 +35,16 @@ public:
 
     void drain();
     bool empty() const { return m_queue.empty(); }
+    // [legendia] With nothing queued, a packet that would be submitted and drained at once is processed in place,
+    // without copying it into the queue.
+    void processNow(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes);
 
 private:
     ProcessPacketFn m_processFn;
     std::vector<GifArbiterPacket> m_queue;
 
     static bool isImagePacket(const uint8_t *data, uint32_t sizeBytes);
+    static void debugFindZ(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes);
     static uint8_t pathPriority(GifPathId id);
 };
 

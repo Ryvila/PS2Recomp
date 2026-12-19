@@ -124,9 +124,31 @@ namespace
         ps2_stubs::sceSifSetDma(rdram, ctx, runtime);
     }
 
+    constexpr uint32_t kSif0PacketEeAddr = 0x00020700u;
+
+    // [legendia] The EE arms SIF0 (sceSifSetDChain) and the IOP sends a command packet: DMAC cause 5 is raised
+    // once the packet has landed in EE RAM.
+    void schedulerSif0Entry(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        runtime->eeScheduler().addIrqHandler(true,
+                                             5u,
+                                             kSchedulerSifDmaHandlerPc,
+                                             true,
+                                             kSchedulerSifDmaHandlerArg,
+                                             0u,
+                                             0u);
+        ps2x::iop::SifChunk packet;
+        packet.eeAddress = kSif0PacketEeAddr;
+        packet.data = {0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00};
+        packet.interrupt = true;
+        ps2_stubs::sif0Push(runtime, {packet});
+        g_sifDmaResult = static_cast<int32_t>(readGuestU32(rdram, kSif0PacketEeAddr + 8u) == 0x80000008u);
+        ctx->pc = kSchedulerSifDmaResumePc;
+        ps2_stubs::sceSifSetDChain(rdram, ctx, runtime);
+    }
+
     void schedulerSifDmaResume(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
     {
-        g_sifDmaResult = getRegS32(*ctx, 2);
         ctx->pc = 0u;
         runtime->requestStop();
     }
@@ -281,51 +303,40 @@ void register_ps2_sif_dma_tests()
             t.Equals(getRegS32(env.ctx, 2), 0, "isceSifSetDChain should mirror sceSifSetDChain");
         });
 
-        tc.Run("sceSifSetDma dispatches enabled DMAC handlers for cause 5", [](TestCase &t)
+        tc.Run("an IOP command packet on armed SIF0 raises DMAC cause 5", [](TestCase &t)
         {
             TestEnv env;
 
-            constexpr uint32_t kSrcAddr = 0x00020400u;
-            constexpr uint32_t kDstAddr = 0x00020500u;
             constexpr uint32_t kHandlerWriteAddr = 0x00020600u;
 
             g_dmacHandlerWriteAddr = kHandlerWriteAddr;
             g_dmacHandlerValue = 0xCAFEBABEu;
             g_dmacHandlerLastCause = 0u;
             g_dmacHandlerLastArg = 0u;
-            g_sifDmaResult = 0;
-            env.runtime.registerFunction(kSchedulerSifDmaEntryPc, schedulerSifDmaEntry);
+            g_sifDmaResult = -1;
+            env.runtime.registerFunction(kSchedulerSifDmaEntryPc, schedulerSif0Entry);
             env.runtime.registerFunction(kSchedulerSifDmaResumePc, schedulerSifDmaResume);
             env.runtime.registerFunction(kSchedulerSifDmaHandlerPc, testDmacHandler);
-
-            std::array<uint8_t, 16> payload{};
-            for (size_t i = 0; i < payload.size(); ++i)
-            {
-                payload[i] = static_cast<uint8_t>(0x40u + i);
-            }
-            std::memcpy(env.rdram.data() + kSrcAddr, payload.data(), payload.size());
-
-            const Ps2SifDmaTransfer desc{
-                kSrcAddr,
-                kDstAddr,
-                static_cast<int32_t>(payload.size()),
-                0};
-            std::memcpy(env.rdram.data() + kSchedulerSifDmaDescAddr, &desc, sizeof(desc));
+            // SIF0 writes the runtime's EE RAM, so the scheduler runs on it too.
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+            uint8_t *const ram = env.runtime.memory().getRDRAM();
 
             R5900Context mainContext{};
             mainContext.pc = kSchedulerSifDmaEntryPc;
-            env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+            env.runtime.eeScheduler().reset(ram, mainContext);
             env.runtime.eeScheduler().run();
 
-            t.IsTrue(g_sifDmaResult > 0, "sceSifSetDma should still report success");
-            t.Equals(readGuestU32(env.rdram.data(), kHandlerWriteAddr), g_dmacHandlerValue,
-                     "the scheduler should execute the queued DMAC invocation");
-            t.Equals(g_dmacHandlerLastCause, 5u, "DMAC handler should observe cause 5");
+            t.Equals(g_sifDmaResult, 0, "the packet should wait until the EE arms SIF0");
+            t.Equals(readGuestU32(ram, kSif0PacketEeAddr + 8u), 0x80000008u,
+                     "the packet should land in EE RAM once SIF0 is armed");
+            t.Equals(readGuestU32(ram, kHandlerWriteAddr), g_dmacHandlerValue,
+                     "the scheduler should execute the DMAC handler");
+            t.Equals(g_dmacHandlerLastCause, 5u, "the DMAC handler should observe cause 5 (SIF0)");
             t.Equals(g_dmacHandlerLastArg, kSchedulerSifDmaHandlerArg,
-                     "DMAC handler should receive registered argument");
+                     "the DMAC handler should receive its registered argument");
         });
 
-        tc.Run("resetSifState seeds boot-ready SIF registers", [](TestCase &t)
+        tc.Run("SIF flag registers: SMFLAG is set by the IOP and cleared by the EE, MSFLAG the other way", [](TestCase &t)
         {
             TestEnv env;
 
@@ -335,14 +346,34 @@ void register_ps2_sif_dma_tests()
                 ps2_stubs::sceSifGetReg(env.rdram.data(), &env.ctx, &env.runtime);
                 return ::getRegU32(&env.ctx, 2);
             };
+            auto setReg = [&](uint32_t reg, uint32_t value)
+            {
+                setRegU32(env.ctx, 4, reg);
+                setRegU32(env.ctx, 5, value);
+                ps2_stubs::sceSifSetReg(env.rdram.data(), &env.ctx, &env.runtime);
+            };
 
-            t.Equals(getReg(0x4u), 0x00020000u, "SIF boot status register should expose ready bit by default");
-            t.Equals(getReg(0x80000000u), 0u, "SIF main-address register should default to zero");
-            t.Equals(getReg(0x80000001u), 0u, "SIF sub-address register should default to zero");
-            t.Equals(getReg(0x80000002u), 0u, "SIF mscom register should default to zero");
+            t.Equals(getReg(0x4u), 0u, "SMFLAG should be clear until the IOP boots");
+            ps2_stubs::sifIopSetReg(0x4u, 0x00070000u);
+            t.Equals(getReg(0x4u), 0x00070000u, "an IOP write should set SMFLAG bits");
+            setReg(0x4u, 0x00020000u);
+            t.Equals(getReg(0x4u), 0x00050000u, "an EE write should clear SMFLAG bits");
+
+            setReg(0x3u, 0x00010000u);
+            t.Equals(ps2_stubs::sifIopGetReg(0x3u), 0x00010000u, "an EE write should set MSFLAG bits");
+            ps2_stubs::sifIopSetReg(0x3u, 0x00010000u);
+            t.Equals(getReg(0x3u), 0u, "an IOP write should clear MSFLAG bits");
+
+            ps2_stubs::sifIopSetReg(0x2u, 0x0001F000u);
+            t.Equals(getReg(0x2u), 0x0001F000u, "SMCOM should hold the IOP's value");
+            setReg(0x2u, 0x12345678u);
+            t.Equals(getReg(0x2u), 0x0001F000u, "the EE should not change SMCOM");
+
+            t.Equals(getReg(0x80000000u), 0u, "the kernel's SIF variables should default to zero");
+            t.Equals(getReg(0x80000002u), 0u, "the kernel's SIF variables should default to zero");
         });
 
-        tc.Run("sceSifExitCmd restores default boot-ready SIF registers", [](TestCase &t)
+        tc.Run("sceSifExitCmd clears the kernel SIF variables", [](TestCase &t)
         {
             TestEnv env;
 
@@ -364,8 +395,8 @@ void register_ps2_sif_dma_tests()
                 return ::getRegU32(&env.ctx, 2);
             };
 
-            t.Equals(getReg(0x4u), 0x00020000u, "sceSifExitCmd should restore the boot-ready status bit");
-            t.Equals(getReg(0x80000002u), 0u, "sceSifExitCmd should clear transient mscom state");
+            t.Equals(getReg(0x4u), 0u, "sceSifExitCmd should leave SMFLAG to the IOP (an EE write only clears bits)");
+            t.Equals(getReg(0x80000002u), 0u, "sceSifExitCmd should clear the kernel's SIF variables");
         });
 
         tc.Run("sceSifSetDma rejects invalid descriptors without partial writes", [](TestCase &t)

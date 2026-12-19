@@ -25,7 +25,7 @@ namespace ps2x::iop::detail
     }
 
     IopMemory::IopMemory()
-        : m_ram(RamSize), m_owned(RamSize), m_scratch(ScratchSize), m_spu2(m_ram)
+        : m_ram(RamSize), m_scratch(ScratchSize), m_spu2(m_ram)
     {
         reset();
     }
@@ -33,7 +33,6 @@ namespace ps2x::iop::detail
     void IopMemory::reset()
     {
         std::fill(m_ram.begin(), m_ram.end(), uint8_t{0});
-        std::fill(m_owned.begin(), m_owned.end(), uint8_t{0});
         std::fill(m_scratch.begin(), m_scratch.end(), uint8_t{0});
         m_hardware.clear();
         m_allocations.clear();
@@ -111,7 +110,6 @@ namespace ps2x::iop::detail
         if (phys < RamSize)
         {
             m_ram[phys] = value;
-            markOwned(phys, sizeof(value));
             return;
         }
         if (phys >= ScratchBase && phys < ScratchBase + ScratchSize)
@@ -144,7 +142,6 @@ namespace ps2x::iop::detail
         if (phys + 1u < RamSize)
         {
             std::memcpy(m_ram.data() + phys, &value, sizeof(value));
-            markOwned(phys, sizeof(value));
             return;
         }
         if ((phys & 1u) == 0u && IopSpu2::contains(phys))
@@ -162,7 +159,6 @@ namespace ps2x::iop::detail
         if ((phys & 3u) == 0u && phys + 3u < RamSize)
         {
             std::memcpy(m_ram.data() + phys, &value, sizeof(value));
-            markOwned(phys, sizeof(value));
             return;
         }
         if ((phys & 3u) == 0u && phys >= ScratchBase && phys + 3u < ScratchBase + ScratchSize)
@@ -205,7 +201,6 @@ namespace ps2x::iop::detail
         if (size != 0u)
         {
             std::memcpy(m_ram.data() + phys, source, size);
-            markOwned(phys, size);
         }
         return true;
     }
@@ -218,7 +213,6 @@ namespace ps2x::iop::detail
         if (size != 0u)
         {
             std::memset(m_ram.data() + phys, 0, size);
-            markOwned(phys, size);
         }
         return true;
     }
@@ -228,16 +222,7 @@ namespace ps2x::iop::detail
         const uint32_t phys = physicalAddress(address);
         if (phys > RamSize || size > RamSize - phys)
             return false;
-        return std::all_of(m_owned.begin() + phys, m_owned.begin() + phys + size,
-                           [](uint8_t value)
-                           { return value != 0u; });
-    }
-
-    void IopMemory::markOwned(uint32_t address, size_t size)
-    {
-        if (address > RamSize || size > RamSize - address)
-            return;
-        std::fill(m_owned.begin() + address, m_owned.begin() + address + size, uint8_t{1});
+        return true;
     }
 
     bool IopMemory::isHardwareAddress(uint32_t address) const
@@ -323,8 +308,12 @@ namespace ps2x::iop::detail
         if (!m_spu2.startDma(core, madr, static_cast<uint32_t>(transferWords * 4u), toSpu))
             return; // AutoDMA keeps CHCR busy until playback has drained it
 
-        m_hardware[address] = value & ~kDmaStart;
-        queueInterrupt(secondCore ? kDmaSpu1Irq : kDmaSpu0Irq, std::max<uint64_t>(transferWords * 2u, 64u));
+        // STR stays set until the transfer is done (finishDma); libsd may poll it.
+        // [legendia] PCSX2's SPU2 DMA timing (SPU2/Dma.cpp, CYCLES_PER_WORD = 24 per 16-bit unit): 48 IOP cycles
+        // per 32-bit word; a read schedules one more unit to raise its interrupt after the last data.
+        constexpr uint64_t kSpu2DmaCyclesPerHalfword = 24u;
+        const uint64_t dmaCycles = transferWords * 2u * kSpu2DmaCyclesPerHalfword + (toSpu ? 0u : kSpu2DmaCyclesPerHalfword);
+        queueInterrupt(secondCore ? kDmaSpu1Irq : kDmaSpu0Irq, dmaCycles);
     }
 
     void IopMemory::mixSpu2(uint32_t frames, std::vector<int16_t> &out)
@@ -352,6 +341,14 @@ namespace ps2x::iop::detail
             m_hardware[kDmaSpu1Chcr] &= ~kDmaStart;
             queueInterrupt(kDmaSpu1Irq, 0u);
         }
+    }
+
+    void IopMemory::finishDma(int irq) noexcept
+    {
+        if (irq == kDmaSpu0Irq)
+            m_hardware[kDmaSpu0Chcr] &= ~kDmaStart;
+        else if (irq == kDmaSpu1Irq)
+            m_hardware[kDmaSpu1Chcr] &= ~kDmaStart;
     }
 
     void IopMemory::queueInterrupt(int irq, uint64_t delayCycles)
@@ -399,7 +396,6 @@ namespace ps2x::iop::detail
             else
             {
                 m_sio2.dmaOut(m_ram.data() + madr, size);
-                markOwned(madr, size);
             }
             madr += static_cast<uint32_t>(size);
         }
@@ -439,7 +435,6 @@ namespace ps2x::iop::detail
                                                [](const Allocation &block, uint32_t value)
                                                { return block.address < value; });
         m_allocations.insert(position, {address, size});
-        markOwned(address, size);
         return address;
     }
 
@@ -450,9 +445,6 @@ namespace ps2x::iop::detail
                                         { return candidate.address == address; });
         if (block == m_allocations.end())
             return false;
-        std::fill(m_owned.begin() + block->address,
-                  m_owned.begin() + block->address + block->size,
-                  uint8_t{0});
         m_allocations.erase(block);
         return true;
     }

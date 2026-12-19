@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "MemoryCard.h"
+#include "ps2x/iop/host_clock.h"
 
 namespace ps2_stubs
 {
@@ -410,20 +411,17 @@ namespace ps2_stubs
                 return kMcResultUpLimitHandle;
             }
 
-            for (int attempt = 0; attempt < 0x10000; ++attempt)
+            // [legendia] mcman hands out the lowest free slot of its handle table, starting at 0, and games rely on
+            // it: Tales of Legendia's open wrapper (0x233750) drops the returned fd and then seeks/writes fd 0.
+            for (int32_t fd = 0; fd < static_cast<int32_t>(kMcMaxOpenFiles); ++fd)
             {
-                if (g_mcNextFd <= 0)
-                {
-                    g_mcNextFd = 1;
-                }
-
-                const int32_t fd = g_mcNextFd++;
                 if (g_mcFiles.find(fd) != g_mcFiles.end())
                 {
                     continue;
                 }
 
                 g_mcFiles.emplace(fd, McOpenFile{file, port, hostPath});
+                g_mcNextFd = fd + 1;
                 return fd;
             }
 
@@ -576,6 +574,7 @@ namespace ps2_stubs
                 }
                 g_mcFiles.erase(it);
             }
+            RUNTIME_LOG("[MC] Close fd=" << fd << " -> result=" << result); // [legendia]
             setMcCommandResultLocked(kMcCmdClose, result);
         }
         setReturnS32(ctx, 0);
@@ -624,6 +623,7 @@ namespace ps2_stubs
                 }
             }
 
+            RUNTIME_LOG("[MC] Delete -> result=" << result); // [legendia]
             setMcCommandResultLocked(kMcCmdDelete, result);
         }
         setReturnS32(ctx, 0);
@@ -764,7 +764,7 @@ namespace ps2_stubs
                     if (std::filesystem::exists(hostDir, ec) && !ec &&
                         std::filesystem::is_directory(hostDir, ec))
                     {
-                        const std::time_t now = std::time(nullptr);
+                        const std::time_t now = ps2x::iop::guestNow(); // [legendia] emulated RTC
                         auto appendSpecial = [&](const std::string &name)
                         {
                             if (!wildcardMatch(pattern, name))
@@ -975,6 +975,7 @@ namespace ps2_stubs
                 }
             }
 
+            RUNTIME_LOG("[MC] Mkdir port=" << port << " '" << path << "' -> result=" << result); // [legendia]
             setMcCommandResultLocked(kMcCmdMkdir, result);
         }
         setReturnS32(ctx, 0);
@@ -1038,6 +1039,7 @@ namespace ps2_stubs
                     }
                 }
             }
+            RUNTIME_LOG("[MC] Open port=" << port << " '" << path << "' flags=0x" << std::hex << flags << std::dec << " -> result=" << result); // [legendia]
             setMcCommandResultLocked(kMcCmdOpen, result);
         }
         setReturnS32(ctx, 0);
@@ -1068,6 +1070,7 @@ namespace ps2_stubs
             }
             else
             {
+                ps2GuestHostWillWrite(dst, static_cast<size_t>(size)); // [legendia] DmaMirror
                 const size_t bytesRead = std::fread(dst, 1u, static_cast<size_t>(size), it->second.file);
                 result = std::ferror(it->second.file) ? kMcResultDeniedPermit : static_cast<int32_t>(bytesRead);
                 if (std::ferror(it->second.file))
@@ -1152,6 +1155,7 @@ namespace ps2_stubs
                 }
             }
 
+            RUNTIME_LOG("[MC] Seek fd=" << fd << " offset=" << offset << " origin=" << origin << " -> result=" << result); // [legendia]
             setMcCommandResultLocked(kMcCmdSeek, result);
         }
         setReturnS32(ctx, 0);
@@ -1185,6 +1189,7 @@ namespace ps2_stubs
                 }
             }
 
+            RUNTIME_LOG("[MC] SetFileInfo '" << path << "' -> result=" << result); // [legendia]
             setMcCommandResultLocked(kMcCmdSetFileInfo, result);
         }
         setReturnS32(ctx, 0);
@@ -1301,6 +1306,7 @@ namespace ps2_stubs
                 }
             }
 
+            RUNTIME_LOG("[MC] Write fd=" << fd << " src=0x" << std::hex << srcAddr << std::dec << " size=" << size << (src ? "" : " (address not mapped)") << " -> result=" << result); // [legendia]
             setMcCommandResultLocked(kMcCmdWrite, result);
         }
         setReturnS32(ctx, 0);

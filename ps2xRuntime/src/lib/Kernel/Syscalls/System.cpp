@@ -6,17 +6,25 @@ namespace ps2_syscalls
     void GsSetCrt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         int interlaced = getRegU32(ctx, 4); // $a0 - 0=non-interlaced, 1=interlaced
-        int videoMode = getRegU32(ctx, 5);  // $a1 - 0=NTSC, 1=PAL, 2=VESA, 3=HiVision
+        int videoMode = getRegU32(ctx, 5);  // $a1 - 2=NTSC, 3=PAL, 0x1A..=VESA, 0x50..=DTV ([legendia] was documented as 0/1)
         int frameMode = getRegU32(ctx, 6);  // $a2 - 0=field, 1=frame
 
         if (runtime)
         {
-            auto &gs = runtime->memory().gs();
+            auto &gs = (runtime->memory().syncFeed(PS2Memory::FeedSync::Gs), runtime->memory().gs());
             const uint64_t smode2 =
                 (static_cast<uint64_t>(interlaced) & 0x1ull) |
                 ((static_cast<uint64_t>(frameMode) & 0x1ull) << 1);
 
             gs.smode2 = smode2;
+
+            // [legendia] The BIOS SetGsCrt also programs SMODE1 for the video mode (a1: 2 = NTSC, 3 = PAL). The values
+            // are the BIOS ones: RC=4, LC=32 (analog), T1248=1, CMOD=2 (NTSC) or 3 (PAL), PRST=1, SINT=1, SPML=4,
+            // CLKSEL=1, NVCK=1, SLCK2=1, VCKSEL=1. paraLLEl-GS derives the scanout mode from CMOD and LC.
+            if (videoMode == 2)
+                gs.smode1 = 0x0000000740834504ull;
+            else if (videoMode == 3)
+                gs.smode1 = 0x0000000740836504ull;
 
             // Keep CRT1 enabled after the BIOS syscall selects a display mode.
             if ((gs.pmode & 0x3ull) == 0ull)
@@ -39,10 +47,11 @@ namespace ps2_syscalls
 
     void GsGetIMR(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 70u);
         uint64_t imr = 0;
         if (runtime)
         {
-            imr = runtime->memory().gs().imr;
+            imr = (runtime->memory().syncFeed(PS2Memory::FeedSync::Gs), runtime->memory().gs()).imr;
         }
 
         RUNTIME_LOG("PS2 GsGetIMR: Returning IMR=0x" << std::hex << imr
@@ -55,17 +64,19 @@ namespace ps2_syscalls
 
     void iGsGetIMR(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 46u);
         GsGetIMR(rdram, ctx, runtime);
     }
 
     void GsPutIMR(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 74u);
         const uint64_t newImr = GPR_U64(ctx, 4);
         uint64_t oldImr = 0;
         if (runtime)
         {
-            oldImr = runtime->memory().gs().imr;
-            runtime->memory().gs().imr = newImr;
+            oldImr = (runtime->memory().syncFeed(PS2Memory::FeedSync::Gs), runtime->memory().gs()).imr;
+            (runtime->memory().syncFeed(PS2Memory::FeedSync::Gs), runtime->memory().gs()).imr = newImr;
         }
         RUNTIME_LOG("PS2 GsPutIMR: " << " new=0x" << newImr
                                      << " a0_64=0x" << GPR_U64(ctx, 4)
@@ -79,6 +90,7 @@ namespace ps2_syscalls
 
     void iGsPutIMR(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 50u);
         GsPutIMR(rdram, ctx, runtime);
     }
 
@@ -93,6 +105,7 @@ namespace ps2_syscalls
 
     void GetOsdConfigParam(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 124u);
         uint32_t paramAddr = getRegU32(ctx, 4); // $a0 - pointer to parameter structure
 
         if (!getMemPtr(rdram, paramAddr))
@@ -119,6 +132,7 @@ namespace ps2_syscalls
 
     void SetOsdConfigParam(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 124u);
         uint32_t paramAddr = getRegU32(ctx, 4); // $a0 - pointer to parameter structure
 
         if (!getConstMemPtr(rdram, paramAddr))
@@ -493,14 +507,14 @@ namespace ps2_syscalls
         {
             if (stackSizeSigned > 0)
             {
+                // [legendia] stack == -1 places the stack at the top of RAM: [RAM - size, RAM).
+                // The returned $sp must be the TOP of that range (as in the stack != -1 branch);
+                // returning the bottom makes the stack grow into the game's heap.
                 const uint32_t requestedSize = static_cast<uint32_t>(stackSizeSigned);
+                sp = PS2_RAM_SIZE;
                 if (requestedSize < PS2_RAM_SIZE)
                 {
-                    sp = PS2_RAM_SIZE - requestedSize;
-                }
-                else
-                {
-                    sp = PS2_RAM_SIZE;
+                    initialStack = PS2_RAM_SIZE - requestedSize;
                 }
             }
             else
@@ -523,7 +537,10 @@ namespace ps2_syscalls
         sp &= ~0xFu;
         if (stack == 0xFFFFFFFFu)
         {
-            initialStack = sp;
+            if (initialStack == 0u)
+            {
+                initialStack = sp;
+            }
         }
         else if (stack != 0u)
         {
@@ -587,6 +604,7 @@ namespace ps2_syscalls
     // 0x3E EndOfHeap: commonly returns current heap end; keep it stable for now.
     void EndOfHeap(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 78u);
         (void)rdram;
 
         static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
@@ -600,6 +618,7 @@ namespace ps2_syscalls
 
     void GetMemorySize(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        chargeBiosSyscall(runtime, 70u);
         (void)rdram;
         (void)runtime;
         setReturnU32(ctx, PS2_RAM_SIZE);

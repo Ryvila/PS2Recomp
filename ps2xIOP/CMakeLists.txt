@@ -10,12 +10,15 @@ add_library(ps2_iop STATIC
     src/iop_subsystem.cpp
     src/emulator/iop_emulator.cpp
     src/emulator/core/iop_cpu.cpp
+    src/emulator/core/iop_native.cpp
     src/emulator/core/iop_kernel.cpp
     src/emulator/core/iop_memory.cpp
     src/emulator/core/iop_sio2.cpp
     src/emulator/core/iop_spu2.cpp
     src/emulator/services/iop_module_loader.cpp
     src/emulator/services/iop_rpc.cpp
+    src/emulator/services/iop_rom_services.cpp
+    src/emulator/core/iop_mc_format.cpp
     src/emulator/imports/iop_cdvd.cpp
     src/emulator/imports/iop_dmacman.cpp
     src/emulator/imports/iop_heaplib.cpp
@@ -29,9 +32,22 @@ add_library(ps2_iop STATIC
     src/emulator/imports/iop_sysmem.cpp
     src/emulator/imports/iop_timrman.cpp
     src/emulator/imports/iop_vblank.cpp
+    src/input/pad_service.cpp
     src/modules/dbcman.cpp
     src/modules/libsd.cpp
     src/modules/mcserv.cpp
+    src/sound/cri_streams.cpp
+    src/sound/effect_slots.cpp
+    src/sound/song_player.cpp
+    src/sound/sound_bank.cpp
+    src/sound/sound_engine.cpp
+    src/sound/sound_services.cpp
+    src/sound/sound_tables.cpp
+    src/sound/synth.cpp
+    src/sound/voice_mixer.cpp
+    src/storage/card_file_system.cpp
+    src/storage/card_service.cpp
+    src/storage/memory_card.cpp
 )
 
 target_compile_features(ps2_iop PUBLIC cxx_std_20)
@@ -60,6 +76,11 @@ if(PS2X_IOP_BUILD_TESTS)
     add_executable(ps2_iop_compatibility_tests tests/iop_compatibility_tests.cpp)
     target_link_libraries(ps2_iop_compatibility_tests PRIVATE ps2_iop)
     add_test(NAME ps2_iop_compatibility_tests COMMAND ps2_iop_compatibility_tests)
+
+    add_executable(ps2_iop_card_tests tests/card_file_system_tests.cpp)
+    target_link_libraries(ps2_iop_card_tests PRIVATE ps2_iop)
+    target_include_directories(ps2_iop_card_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME ps2_iop_card_tests COMMAND ps2_iop_card_tests)
 
     add_executable(ps2_iop_import_version_tests tests/iop_import_version_tests.cpp)
     target_link_libraries(ps2_iop_import_version_tests PRIVATE ps2_iop)

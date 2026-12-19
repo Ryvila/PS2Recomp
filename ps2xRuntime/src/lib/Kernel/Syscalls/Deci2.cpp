@@ -125,7 +125,27 @@ namespace ps2_syscalls
 {
     void Deci2Call(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-#if defined(_DEBUG) || defined(RUNTIME_DECI2CALL)
+        // [legendia] A retail PS2 has no DECI2 manager (no development kit is attached): the kernel refuses the
+        // protocol calls, so a game's TTY library never initialises (in PCSX2 with the real BIOS, Tales of Legendia's
+        // TTY flag stays 0). Only kputs, the kernel's own debug print, is shown, as PCSX2 logs it. Release builds used
+        // to leave v0 untouched here, i.e. garbage. PS2X_DECI2_HOST=1 restores the old debug host channel below.
+        static const bool s_hostChannel = std::getenv("PS2X_DECI2_HOST") != nullptr;
+        if (!s_hostChannel)
+        {
+            const int32_t code = static_cast<int32_t>(getRegU32(ctx, 4));
+            if (code == 16)
+            {
+                uint32_t textAddr = 0;
+                readDeci2U32(rdram, getRegU32(ctx, 5), textAddr);
+                const std::string text = readGuestCStringBounded(rdram, textAddr, 4096u);
+                logDeci2Text("[kputs] ", text);
+                setReturnS32(ctx, static_cast<int32_t>(text.size()));
+                return;
+            }
+            setReturnS32(ctx, -1);
+            return;
+        }
+        {
         const int32_t code = static_cast<int32_t>(getRegU32(ctx, 4));
         const uint32_t argsAddr = getRegU32(ctx, 5);
 
@@ -230,6 +250,6 @@ namespace ps2_syscalls
             return;
         }
         }
-#endif
+        }
     }
 }

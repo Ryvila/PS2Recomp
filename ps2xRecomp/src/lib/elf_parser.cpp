@@ -2420,6 +2420,20 @@ namespace ps2recomp
         int skippedNonExecutable = 0;
         int skippedInvalidRange = 0;
         std::unordered_set<uint32_t> mapStarts;
+        // [legendia] Ghidra gives a function's end as the end of its last body chunk. A function whose body is not
+        // contiguous (a short head plus a shared tail chunk far away) then covered everything in between, often other
+        // functions, and was emitted whole once per such entry: 13 functions of 852 bytes in all spanned 1 MB of code
+        // (~50 MB of C++, most of a full build's time). Their end is cut at the next function start; the far chunk is
+        // its own function in the map, reached by the branch like any other. Only real function starts count as the
+        // cut: Ghidra also exports labels inside functions (entry_*, caseD_*, switchD_*, default, LAB_*), and a
+        // function with a jump table must keep its cases.
+        std::vector<std::pair<size_t, uint32_t>> bodySizes; // index in m_extraFunctions, Ghidra's body size in bytes
+        std::vector<uint32_t> realStarts;
+        auto isInnerLabel = [](const std::string &n)
+        {
+            return n.rfind("entry_", 0) == 0 || n.rfind("caseD_", 0) == 0 || n.rfind("switchD_", 0) == 0 ||
+                   n.rfind("LAB_", 0) == 0 || n == "default";
+        };
         while (std::getline(file, line))
         {
             if (line.empty())
@@ -2463,6 +2477,18 @@ namespace ps2recomp
                 func.isStub = false;
                 func.isSkipped = false;
 
+                uint32_t bodySize = 0;
+                try
+                {
+                    bodySize = static_cast<uint32_t>(std::stoul(sizeStr, nullptr, 0));
+                }
+                catch (...)
+                {
+                }
+                if (bodySize != 0 && end - start > bodySize)
+                    bodySizes.emplace_back(m_extraFunctions.size(), bodySize);
+                if (!isInnerLabel(name))
+                    realStarts.push_back(start);
                 m_extraFunctions.push_back(std::move(func));
                 mapStarts.insert(start);
                 count++;
@@ -2470,6 +2496,27 @@ namespace ps2recomp
             catch (...)
             {
                 continue;
+            }
+        }
+
+        if (!bodySizes.empty())
+        {
+            std::vector<uint32_t> &sortedStarts = realStarts;
+            std::sort(sortedStarts.begin(), sortedStarts.end());
+            int cut = 0;
+            for (const auto &[index, bodySize] : bodySizes)
+            {
+                Function &func = m_extraFunctions[index];
+                auto next = std::upper_bound(sortedStarts.begin(), sortedStarts.end(), func.start);
+                if (next != sortedStarts.end() && *next < func.end)
+                {
+                    func.end = *next;
+                    ++cut;
+                }
+            }
+            if (m_reporter && cut > 0)
+            {
+                m_reporter->info("ghidra-map", "Cut " + std::to_string(cut) + " non-contiguous Ghidra function(s) at the next function start");
             }
         }
 

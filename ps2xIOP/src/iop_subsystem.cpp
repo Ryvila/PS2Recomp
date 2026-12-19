@@ -27,10 +27,25 @@ namespace ps2x::iop
             rebuildRoutes();
         }
 
+        // [legendia] Asked for every SIF transfer and RPC ABI choice; isLoaded builds a key string per alias, so the
+        // answer is kept until the loaded modules change.
         bool serviceActive(const detail::IopService &service) const
         {
-            return moduleManager.isLoaded(service.moduleAliases());
+            const uint64_t generation = moduleManager.loadedGeneration();
+            if (activeGeneration != generation)
+            {
+                activeCache.clear();
+                activeGeneration = generation;
+            }
+            for (const auto &[svc, active] : activeCache)
+                if (svc == &service)
+                    return active;
+            const bool active = moduleManager.isLoaded(service.moduleAliases());
+            activeCache.emplace_back(&service, active);
+            return active;
         }
+        mutable std::vector<std::pair<const detail::IopService *, bool>> activeCache;
+        mutable uint64_t activeGeneration = 0;
 
         void refreshServiceModuleKeys()
         {
@@ -174,6 +189,21 @@ namespace ps2x::iop
         m_impl->emulator.runEeCycles(eeCycles);
     }
 
+    uint64_t IopSubsystem::takeRunAheadEeCycles() noexcept
+    {
+        return m_impl->emulator.takeRunAheadEeCycles();
+    }
+
+    bool IopSubsystem::sifBusy() const noexcept
+    {
+        return m_impl->emulator.sifBusy();
+    }
+
+    bool IopSubsystem::takeResetRequest() noexcept
+    {
+        return m_impl->emulator.takeResetRequest();
+    }
+
     RpcAbi IopSubsystem::selectRpcAbi(const RpcAbiRequest &request) const
     {
         for (const auto &service : m_impl->coreServices)
@@ -273,7 +303,7 @@ namespace ps2x::iop
             DebugService row;
             row.name = service->name();
             row.sids.assign(service->sids().begin(), service->sids().end());
-            row.active = m_impl->serviceActive(*service);
+            row.active = m_impl->moduleManager.isLoaded(service->moduleAliases()); // uncached: may run on another thread
             service->appendDebugMetrics(row.metrics);
             snapshot.services.push_back(std::move(row));
         }

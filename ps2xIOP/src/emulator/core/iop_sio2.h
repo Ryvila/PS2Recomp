@@ -48,8 +48,8 @@ namespace ps2x::iop::detail
         size_t m_transferAddress = 0;
     };
 
-    // A DualShock 2 at rest. Real input reaches the game through the EE-side pad library, but IOP drivers
-    // such as sio2d judge the bus by the controller in port 1, as on a console where one is always plugged in.
+    // A DualShock 2 in port 1. [legendia] It reports the host keyboard/gamepad (ps2x/iop/host_pad.h, where pad
+    // recording and replay hook in): the game's libpad2 reads it through DBCMAN and DS2U_D, which poll it over SIO2.
     class IopDualShock2
     {
     public:

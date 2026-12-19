@@ -198,8 +198,8 @@ namespace GSMem
     C16SPageLookupTable PageTableC16S{ };
     Z16PageLookupTable  PageTableZ16{ };
     Z16SPageLookupTable PageTableZ16S{ };
-    static P8PageLookupTable   PageTableP8{ };
-    static P4PageLookupTable   PageTableP4{ };
+    P8PageLookupTable   PageTableP8{ }; // [legendia] not static: the copy-sprite path inlines P8 reads
+    P4PageLookupTable   PageTableP4{ }; // [legendia] not static: the PC renderer reads it (gs/pc/)
 
     void InitLookupTables()
     {

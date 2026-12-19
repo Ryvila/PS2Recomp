@@ -1,4 +1,5 @@
 #include "MiniTest.h"
+#include "vu_host_float.h"
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -1633,7 +1634,7 @@ void register_ps2_vu1_tests()
                      "CLIP should shift and commit the six new comparison bits");
         });
 
-        tc.Run("VU1 FMAC normalizes overflow and underflow before writing results", [](TestCase &t)
+        tc.Run("VU1 FMAC saturates overflow and flushes underflow before writing results", [](TestCase &t)
         {
             Vu1Fixture fx;
             t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
@@ -1642,7 +1643,10 @@ void register_ps2_vu1_tests()
                                    makeVuUpper(0x2Au, 0xFu, 2u, 1u, 3u));
 
             VU1Interpreter vu1;
-            vu1.state().vf[1][0] = std::numeric_limits<float>::max();
+            // [legendia] 2^128 (exponent 255, an ordinary PS2 number) * 2 overflows; FLT_MAX * 2 would not (it
+            // is 0x7FFFFFFF, the largest PS2 value).
+            const uint32_t twoPow128 = 0x7F800000u;
+            std::memcpy(&vu1.state().vf[1][0], &twoPow128, 4);
             vu1.state().vf[1][1] = std::numeric_limits<float>::min();
             vu1.state().vf[1][2] = -2.0f;
             vu1.state().vf[1][3] = 0.0f;
@@ -1659,8 +1663,10 @@ void register_ps2_vu1_tests()
                      "MUL should report x overflow, y underflow+zero, z sign and w zero");
             t.Equals(vu1.state().status, 0x3CFu,
                      "current and sticky status should summarize Z/S/U/O");
-            t.Equals(vu1.state().vf[3][0], std::numeric_limits<float>::max(),
-                     "overflow should clamp to the largest finite VU value");
+            uint32_t xBits = 0u;
+            std::memcpy(&xBits, &vu1.state().vf[3][0], 4);
+            // PC arithmetic (vu_host_float.h) saturates to FLT_MAX; the exact model (PS2X_VU1_EXACT=1) to 0x7FFFFFFF.
+            t.Equals(xBits, vuhf::exact() ? 0x7FFFFFFFu : 0x7F7FFFFFu, "overflow should saturate to the largest value");
             t.Equals(vu1.state().vf[3][1], 0.0f,
                      "underflow should flush to signed zero before writeback");
         });

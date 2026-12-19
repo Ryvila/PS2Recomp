@@ -27,6 +27,8 @@ namespace ps2x::iop::detail
 
         [[nodiscard]] bool isLoaded(std::span<const std::string_view> aliases) const;
         [[nodiscard]] bool recognizes(std::string_view path) const;
+        // [legendia] Changes whenever the set of loaded keys does, so callers can cache isLoaded().
+        [[nodiscard]] uint64_t loadedGeneration() const noexcept { return m_loadedGeneration; }
 
     private:
         struct Record
@@ -45,5 +47,6 @@ namespace ps2x::iop::detail
         std::unordered_map<std::string, int32_t> m_hleIdsByKey;
         std::unordered_map<std::string, uint32_t> m_loadedKeyReferences;
         int32_t m_nextHleId = 0x40000000;
+        uint64_t m_loadedGeneration = 1;
     };
 }

@@ -1,10 +1,15 @@
 #pragma once
+#include <vector>
 
 #include "ps2_stubs.h"
 
 namespace ps2_stubs
 {
     bool dispatchSifCommand(uint8_t *rdram, PS2Runtime *runtime, uint32_t commandId, const void *packet, size_t packetSize) noexcept;
+    // [legendia] SIF hardware (see SIF.cpp "SIF hardware"): the IOP side's registers and SIF0 queue.
+    uint32_t sifIopGetReg(uint32_t reg) noexcept;
+    void sifIopSetReg(uint32_t reg, uint32_t value) noexcept;
+    void sif0Push(PS2Runtime *runtime, std::vector<ps2x::iop::SifChunk> chunks) noexcept;
     void sceSifCmdIntrHdlr(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void sceSifLoadModule(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void sceSifSendCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);

@@ -38,6 +38,8 @@ add_library(ps2_test_lib STATIC
     src/ps2_recompiler_tests.cpp
     src/ps2_runtime_expansion_tests.cpp
     src/ps2_float_semantics_tests.cpp
+    src/ps2_mmi_tests.cpp
+    src/ps2_fpu_hw_tests.cpp
     src/ps2_audio_stream_tests.cpp
 )
 

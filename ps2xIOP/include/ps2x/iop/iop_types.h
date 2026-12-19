@@ -125,6 +125,18 @@ namespace ps2x::iop
         uint32_t sourceAddress = 0;
         uint32_t destinationAddress = 0;
         uint32_t size = 0;
+        // [legendia] sceSifDmaTransfer_t attributes (0x04 INT_O: the IOP is interrupted after this entry, which
+        // is how a SIF command packet arrives; 0x40 ERT).
+        uint32_t attributes = 0;
+    };
+
+    // [legendia] One SIF0 (IOP -> EE) DMA entry: `data` lands at EE address `eeAddress`; `interrupt` ends the EE's
+    // armed SIF0 chain and raises DMAC cause 5 (a command packet for the EE's SIF command handler).
+    struct SifChunk
+    {
+        uint32_t eeAddress = 0;
+        std::vector<uint8_t> data;
+        bool interrupt = false;
     };
 
     struct DebugMetric

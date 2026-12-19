@@ -800,6 +800,7 @@ namespace ps2_stubs
 
         if (hostPtr && fp && size > 0 && count > 0)
         {
+            ps2GuestHostWillWrite(hostPtr, static_cast<size_t>(size) * count); // [legendia] DmaMirror
             items_read = ::fread(hostPtr, size, count, fp);
         }
         else

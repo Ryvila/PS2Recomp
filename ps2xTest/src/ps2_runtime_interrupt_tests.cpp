@@ -187,6 +187,7 @@ namespace
         g_dispatchTrace.push_back(1);
         EeScheduler &scheduler = runtime->eeScheduler();
         scheduler.addIrqHandler(false, 2u, kIntcHandlerPc, true, 0xCAFEu, 0u, 0u);
+        scheduler.setIrqCauseEnabled(false, 2u, true); // EnableIntc: INTC_MASK is 0 after reset
         ctx->pc = kIrqResumePc;
         scheduler.waitVSync(scheduler.currentVSyncTick());
     }
@@ -216,6 +217,7 @@ namespace
                                 0u,
                                 0u,
                                 kIrqRegistrationSp);
+        scheduler.setIrqCauseEnabled(false, 2u, true); // EnableIntc: INTC_MASK is 0 after reset
         ctx->pc = kIrqStackResumePc;
         scheduler.waitVSync(scheduler.currentVSyncTick());
     }
@@ -317,6 +319,7 @@ namespace
         EeScheduler &scheduler = runtime->eeScheduler();
         g_testSemaphoreId = scheduler.createSemaphore(0, 1, 0u, 0u);
         scheduler.addIrqHandler(false, 11u, kTimer2HandlerPc, true, 0u, 0u, 0u);
+        scheduler.setIrqCauseEnabled(false, 11u, true); // EnableIntc: INTC_MASK is 0 after reset
 
         PS2Memory &memory = runtime->memory();
         memory.writeIORegister(kTimer2Count, 0u);
@@ -519,7 +522,10 @@ void register_ps2_runtime_interrupt_tests()
             env.runtime.eeScheduler().run();
 
             t.Equals(g_vsyncFlag, 1u, "VBlank start should set the registered guest flag");
-            t.Equals(g_vsyncTick, 1ull, "the first centralized VBlank deadline should publish tick one");
+            // [legendia] The kernel stores GS CSR at SetVSyncFlag's second address (libgraph's sceGsSyncV returns
+            // its FIELD bit), not a vblank count.
+            t.Equals(g_vsyncTick & 0x2000ull, 0x2000ull,
+                     "the first VBlank should publish GS CSR with FIELD set at the second SetVSyncFlag address");
             t.Equals(g_resumedResult, 0, "the first VBlank field should return even-field parity");
             t.Equals(g_vsyncCsr & 0x2000ull, 0x2000ull,
                      "the first VBlank should publish GS CSR.FIELD before resuming guest code");

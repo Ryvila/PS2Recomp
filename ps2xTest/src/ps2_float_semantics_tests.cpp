@@ -1,4 +1,5 @@
 #include "MiniTest.h"
+#include <xmmintrin.h>
 #include "ps2recomp/code_generator.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/types.h"
@@ -59,11 +60,9 @@ namespace
         uint32_t fs;
         uint32_t ft;
         uint32_t result;
-        // 0: must match exactly.
-        // 1: the hardware does not round to nearest (ADD.S and MUL.S drop the low bits, the divide unit has its
-        //    own rule); rounding is not emulated, so the row differs in the last mantissa bit.
-        // 2: an ADD.S/SUB.S/MUL.S operand has exponent 0 and a non-zero mantissa. The hardware reads it as
-        //    zero; the fast path does not look for it. Not checked.
+        // The difference this row used to show before the arithmetic was made bit-exact (ps2_softfloat.h): 1, the
+        // last mantissa bit (truncation, the Booth multiplier, the divider's own rule); 2, an operand with exponent
+        // 0 and a non-zero mantissa. Every row must now match exactly.
         int known;
     };
 
@@ -103,21 +102,15 @@ void register_ps2_float_semantics_tests()
     {
         tc.Run("FPU results match the PS2 hardware results from ps2autotests", [](TestCase &t)
         {
+            // The EE thread's MXCSR (round toward zero, denormals as zero), which the inline fast paths rely on.
+            const unsigned savedCsr = _mm_getcsr();
+            _mm_setcsr((savedCsr & ~0x6000u) | 0x6000u | 0x8000u | 0x0040u);
             for (const HardwareVector &v : kHardwareVectors)
             {
-                if (v.known == 2)
-                    continue;
                 const uint32_t got = runHardwareOp(v);
-                if (v.known == 1)
-                {
-                    const uint32_t distance = got > v.result ? got - v.result : v.result - got;
-                    t.IsTrue(distance == 1u, describe(v, got));
-                }
-                else
-                {
-                    t.Equals(got, v.result, describe(v, got));
-                }
+                t.Equals(got, v.result, describe(v, got));
             }
+            _mm_setcsr(savedCsr);
         });
 
         tc.Run("exponent 255 is an ordinary exponent, not Inf or NaN", [](TestCase &t)
@@ -169,6 +162,38 @@ void register_ps2_float_semantics_tests()
             t.Equals(bitsOf(FPU_RSQRT_S(2.0f, -0.0f)), kPlusMax, "x / sqrt(-0) should be +max: the sign of ft is ignored");
             t.Equals(bitsOf(FPU_RSQRT_S(-2.0f, 0.0f)), kMinusMax, "-x / sqrt(+0) should be -max");
             t.Equals(bitsOf(FPU_RSQRT_S(-2.0f, -0.0f)), kMinusMax, "-x / sqrt(-0) should be -max");
+        });
+
+        // [legendia] The EE has no NaN or unordered results: exponent 255 is a number beyond FLT_MAX and exponent 0 is
+        // zero, also in C.cond.S, CVT.W.S, ABS.S and NEG.S.
+        tc.Run("FPU C.EQ/C.LT/C.LE compare PS2 values, never unordered", [](TestCase &t)
+        {
+            const float maxf = floatOf(kPlusMax);
+            const float minf = floatOf(kMinusMax);
+            const float twoPow128 = floatOf(kTwoPow128);
+            const float denormal = floatOf(0x00000001u);
+            t.IsTrue(FPU_C_EQ_S(maxf, maxf), "+max == +max");
+            t.IsTrue(FPU_C_OLT_S(1.0f, maxf), "1 < +max");
+            t.IsTrue(!FPU_C_OLE_S(maxf, 1.0f), "not +max <= 1");
+            t.IsTrue(FPU_C_OLT_S(minf, -1.0f), "-max < -1");
+            t.IsTrue(FPU_C_OLT_S(std::numeric_limits<float>::max(), twoPow128), "FLT_MAX < 2^128");
+            t.IsTrue(FPU_C_OLT_S(twoPow128, maxf), "2^128 < +max");
+            t.IsTrue(FPU_C_EQ_S(denormal, 0.0f), "an exponent-0 value equals zero");
+            t.IsTrue(FPU_C_OLT_S(floatOf(0x80000001u), floatOf(0x00800000u)), "-denormal (zero) < 2^-126");
+            t.IsTrue(FPU_C_EQ_S(-0.0f, 0.0f), "-0 == +0");
+            t.IsTrue(FPU_C_OLE_S(1.0f, 1.0f) && !FPU_C_OLT_S(1.0f, 1.0f), "1 <= 1 but not 1 < 1");
+        });
+
+        tc.Run("FPU CVT.W.S saturates exponent-255 values by sign; ABS.S/NEG.S only touch the sign bit", [](TestCase &t)
+        {
+            t.Equals(static_cast<uint32_t>(FPU_CVT_W_S(floatOf(kPlusMax))), 0x7FFFFFFFu, "+max -> 0x7FFFFFFF");
+            t.Equals(static_cast<uint32_t>(FPU_CVT_W_S(floatOf(kMinusMax))), 0x80000000u, "-max -> 0x80000000");
+            t.Equals(static_cast<uint32_t>(FPU_CVT_W_S(floatOf(kTwoPow128))), 0x7FFFFFFFu, "2^128 -> 0x7FFFFFFF");
+            t.Equals(static_cast<uint32_t>(FPU_CVT_W_S(-2.75f)), 0xFFFFFFFEu, "-2.75 truncates to -2");
+            t.Equals(bitsOf(FPU_ABS_S(floatOf(kMinusMax))), kPlusMax, "abs(-max) = +max");
+            t.Equals(bitsOf(FPU_NEG_S(floatOf(kPlusMax))), kMinusMax, "neg(+max) = -max");
+            t.Equals(bitsOf(FPU_NEG_S(0.0f)), 0x80000000u, "neg(+0) = -0");
+            t.Equals(bitsOf(FPU_ABS_S(FPU_DIV_S(1.0f, 0.0f))), kPlusMax, "abs(1/0) = +max (a turn of zero degrees)");
         });
 
         tc.Run("FPU SQRT.S takes the square root of the magnitude", [](TestCase &t)
