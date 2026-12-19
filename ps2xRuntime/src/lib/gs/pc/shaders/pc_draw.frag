@@ -346,7 +346,7 @@ uint fxRaw(ivec2 p, ivec2 sub)
     return gsReadPixel(fxSrc.z != 0 ? 0x30u : 0x00u, bp, bw, x, y);
 }
 
-// [legendia] The game's "maximum" of a buffer (FUN_0014fad0; gs/pc/fx/native_fx.cpp runBufferMax): what its folds
+// [legendia] The game's "maximum" of a buffer (FUN_0014fad0; gs/pc/fx/fx_screen.cpp runBufferMax): what its folds
 // leave in the pixel the game reads. Every page of the buffer is drawn over one page as a maximum, read as PSMZ32,
 // and that page folded onto itself, still read as PSMZ32: the quadrants are swapped in every read, so the pixel ends
 // as the maximum over all pages of ten positions inside the page, and of the difference of two more (the first fold

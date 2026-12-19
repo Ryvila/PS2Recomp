@@ -1357,7 +1357,7 @@ void VU1Interpreter::finishXgkick()
         return;
 
     {
-        // [legendia] PS2X_VU1_TRACE: fold every XGKICK packet into a running hash (see ps2_runtime.cpp).
+        // [legendia] PS2X_VU1_TRACE: fold every XGKICK packet into a running hash (see ps2_runtime_setup.cpp).
         // Only PS2X_VU1_VERIFY and PS2X_VU1_TRACE read the hash; hashing every packet byte by byte cost ~3 % of
         // the EE thread in the 3D scenes.
         static const bool s_hashKicks = std::getenv("PS2X_VU1_VERIFY") != nullptr || std::getenv("PS2X_VU1_TRACE") != nullptr;

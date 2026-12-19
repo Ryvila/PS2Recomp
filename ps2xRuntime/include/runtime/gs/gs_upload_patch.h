@@ -9,7 +9,7 @@
 //     header  word index (bits 0-19) | kRunFull (bit 31: every bit of every word of the run is written),
 //     count   the run's words (1 .. 2048),
 //     count values, then (not kRunFull) count bit masks (the values are 0 outside them).
-// The renderer applies it to its host copy of the VRAM: copies for the full runs, a masked merge for the others. The decode thread (gs_parallel_backend.cpp) builds the
+// The renderer applies it to its host copy of the VRAM: copies for the full runs, a masked merge for the others. The decode thread (gs_parallel_detail.h, RecordingBackend) builds the
 // list while it records the transfer, so the GS worker only applies it; without the decode thread the renderer builds
 // it itself. Both cut the transfer into chunks with the same cursor (TransferCursor), so the chunks are the same.
 #include <algorithm>

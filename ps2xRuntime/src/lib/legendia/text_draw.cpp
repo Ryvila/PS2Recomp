@@ -26,7 +26,7 @@
 #include "ps2_runtime_macros.h"
 
 extern std::atomic<uint64_t> g_legendiaVsyncTickForDebug;
-extern uint64_t g_legendiaVif1Kicks; // VIF1 chains started (ps2_memory.cpp)
+extern uint64_t g_legendiaVif1Kicks; // VIF1 chains started (ps2_model_items.cpp)
 extern uint64_t g_eeCpFolded;        // raw cycles charged by closing the checkpoint room (EeScheduler.cpp)
 extern int g_legendiaNoYield;        // the generated code's checkpoints only count (ps2_runtime.cpp)
 namespace legendia_shadow

@@ -14,7 +14,7 @@
 // buttons: the pad driver's table at 0x496AC0 (0x1C0 bytes per port; +8 the held buttons, as FUN_00152FF0 returns
 // them; Select = 0x1, R3 = 0x4), in the hook, so the switch happens at the same game frame in a replay as when played.
 // It switches only in a field with random encounters (the hook runs there) and the game still gets the button. The
-// icon (gs_parallel_backend.cpp, present) shows while encounters are off in such a field.
+// icon (gs_parallel_present.cpp, present) shows while encounters are off in such a field.
 #include <atomic>
 #include <cstdint>
 #include <cstdio>

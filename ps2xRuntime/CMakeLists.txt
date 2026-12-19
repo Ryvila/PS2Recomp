@@ -388,6 +388,12 @@ add_library(ps2_runtime STATIC
     src/lib/gs/gs_cpu_backend.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_memory.cpp
+    src/lib/ps2_ee_timers.cpp
+    src/lib/ps2_io_registers.cpp
+    src/lib/ps2_dma.cpp
+    src/lib/ps2_gif_path.cpp
+    src/lib/ps2_vif_packet_cache.cpp
+    src/lib/ps2_feed_stages.cpp
     src/lib/ps2_dma_mirror.cpp
     src/lib/ps2_vif1_chain.cpp
     src/lib/ps2_model_items.cpp
@@ -397,6 +403,13 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_rom_device.cpp
     src/lib/ps2_vfs.cpp
     src/lib/ps2_runtime.cpp
+    src/lib/ps2_runtime_setup.cpp
+    src/lib/ps2_runtime_elf.cpp
+    src/lib/ps2_runtime_dispatch.cpp
+    src/lib/ps2_runtime_exceptions.cpp
+    src/lib/ps2_runtime_guest_heap.cpp
+    src/lib/ps2_runtime_guest_access.cpp
+    src/lib/ps2_runtime_debug.cpp
     src/lib/ps2_vif1_interpreter.cpp
     src/lib/vu/ps2_vu1_core.cpp
     src/lib/vu/ps2_vu1_upper.cpp
@@ -555,7 +568,7 @@ if(PS2X_PARALLEL_GS_DIR AND EXISTS "${PS2X_PARALLEL_GS_DIR}/CMakeLists.txt")
     endif()
     set(PARALLEL_GS_STANDALONE ON CACHE BOOL "" FORCE)
     add_subdirectory(${PS2X_PARALLEL_GS_DIR} parallel-gs EXCLUDE_FROM_ALL)
-    target_sources(ps2_runtime PRIVATE src/lib/gs/gs_parallel_backend.cpp)
+    target_sources(ps2_runtime PRIVATE src/lib/gs/gs_parallel_backend.cpp src/lib/gs/gs_parallel_worker.cpp src/lib/gs/gs_parallel_present.cpp src/lib/gs/gs_parallel_pipeline_cache.cpp)
     target_link_libraries(ps2_runtime PRIVATE parallel-gs)
     target_compile_definitions(ps2_runtime PUBLIC PS2X_HAS_PARALLEL_GS=1)
 

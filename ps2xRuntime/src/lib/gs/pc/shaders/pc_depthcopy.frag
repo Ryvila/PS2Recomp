@@ -1,5 +1,5 @@
 #version 450
-// [legendia] PC renderer: the battle's depth save and restore (gs/pc/fx/native_fx.cpp runDepthCopy, legendia/native_effects.cpp).
+// [legendia] PC renderer: the battle's depth save and restore (gs/pc/fx/fx_depth.cpp runDepthCopy, legendia/native_effects.cpp).
 // The game copies its depth buffer into a colour buffer page by page (read as PSMZ32, drawn as PSMCT32 through a work
 // page, alpha 0x80 from the vertex colour) and back again; as GS memory both directions keep each pixel's value at its
 // own coordinates (the two layout changes of a round trip cancel). Here they are one pass per image pixel:
@@ -186,7 +186,7 @@ void main()
 {
     if (pc.a.z >= 33 && pc.a.z <= 36)
     {
-        // The star effect's chain on its own 256 x 224 image (gs/pc/fx/native_fx.cpp starBright, runBufferMax,
+        // The star effect's chain on its own 256 x 224 image (gs/pc/fx/fx_star.cpp starBright, fx_screen.cpp runBufferMax,
         // runStarNorm, starFlush). uSrc: the image before the step.
         //   mode 33: the bright pass: uSrc2 the library's tables (a row each: 2, 3 and 0):
         //            rgb = table0[min(2 * min(table2[r].r + table3[g].r, 255), 255)].rgb, plus the grey b.x.
@@ -238,7 +238,7 @@ void main()
     }
     if (pc.a.z >= 30 && pc.a.z <= 32)
     {
-        // The field's mist (gs/pc/fx/native_fx.cpp mistPass, legendia/native_effects.cpp kOpMist). uSrc2: four tables
+        // The field's mist (gs/pc/fx/fx_mist.cpp mistPass, legendia/native_effects.cpp kOpMist). uSrc2: four tables
         // of 256, a row each (the library's tables 6, 7, 0x10 and 0x11). The density of a pixel: its depth's (uSrc,
         // a.w the scale's float bits) second and third bytes through tables 6 and 7, added, that through table 0x10:
         // its alpha, times the level b.x over 128.

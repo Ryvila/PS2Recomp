@@ -493,7 +493,7 @@ inline constexpr int kCutoutFlag = 1048576;
 // fog holds how fast (pcSoftSmokeFade), and uDest is a copy of the scene's depth.
 inline constexpr int kSoftSmokeFlag = 2097152;
 // [legendia] texMode.z with 16 (a target as the texture): a texel's alpha under 0x80 is read as 0x40. The battles'
-// shadow strip (gs/pc/fx/native_fx.cpp runShadowCast): the game writes that into the frame's alpha before the strip
+// shadow strip (gs/pc/fx/fx_shadow.cpp runShadowCast): the game writes that into the frame's alpha before the strip
 // reads it; here the texels take it as they are read.
 inline constexpr int kTexFoldAlphaFlag = 4194304;
 // [legendia] The variant of pc_draw.frag a draw's push constants need (pc_draw.frag SPEC): the texture path and the

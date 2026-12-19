@@ -1,7 +1,7 @@
 // [legendia] The VIF1 chain of a 3D frame put together the PC's way (journal/ee-runtime.md "The VIF1 chain in a loop of
 // its own").
 //
-// The general walk (ps2_memory.cpp, writeIORegister) does every channel, the scratchpad, interrupts, stalls, the debug
+// The general walk (ps2_io_registers.cpp, writeIORegister) does every channel, the scratchpad, interrupts, stalls, the debug
 // switches and frame interpolation, with its state on the stack. Of a crowd frame's 27,000 tags all but the last are
 // plain CNT, REF, NEXT, CALL and RET tags in RAM: this loop takes those, with its state in registers, and stops before
 // the first tag that is anything else, which the general walk then takes. The transfer is the same, byte for byte and

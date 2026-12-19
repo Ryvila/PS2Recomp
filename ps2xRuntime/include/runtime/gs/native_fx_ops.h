@@ -1,5 +1,5 @@
 // [legendia] The operations of a native effect run (the end marker's words; src/lib/legendia/native_effects.cpp
-// writes them, gs/pc/fx/native_fx.cpp draws them), read into the steps the effect shader runs. One reader for both
+// writes them, gs/pc/fx/ draws them), read into the steps the effect shader runs. One reader for both
 // sides: the game side promises the renderer a run it can draw (begin marker kind 6, the library's own draws are
 // then dropped unseen), so both must agree on what can be drawn.
 #pragma once
@@ -31,7 +31,7 @@ constexpr uint32_t kOpEnd = 7u;
 //   (x | y << 16) | its colour (R, G, B) << 32 | its weight (FIX) << 56.
 constexpr uint32_t kOpStarBright = 1u, kOpBufferMax = 2u, kOpWobble = 3u, kOpStarStreaks = 4u;
 constexpr uint32_t kStreakDirs = 6u, kStreakPasses = 4u, kStreakTaps = 5u;
-// The battles' shadows (legendia/native_effects.cpp says what the game draws; gs/pc/fx/native_fx.cpp): three
+// The battles' shadows (legendia/native_effects.cpp says what the game draws; gs/pc/fx/fx_shadow.cpp): three
 // operations per figure, each with one word, the figure's rectangle in pages of the 512-wide buffers
 // (x0 | y0 << 8 | x1 << 16 | y1 << 24). The numbers are single bits (PS2X_PC_NO_NATIVE_OPS).
 //   kOpShadowBegin: before the figure's model: the frame's alpha set and the depth cleared over the rectangle.

@@ -28,7 +28,7 @@
 
 extern std::atomic<uint32_t> g_legendiaModelPath;
 extern std::atomic<uint64_t> g_legendiaVsyncTickForDebug;
-extern uint64_t g_legendiaVif1Kicks;     // VIF1 chains started (ps2_memory.cpp)
+extern uint64_t g_legendiaVif1Kicks;     // VIF1 chains started (ps2_model_items.cpp)
 extern bool g_legendiaEeYield;           // a checkpoint was due: the generated callers return (ps2_runtime.cpp)
 extern uint64_t g_eeCpFolded;            // raw cycles charged by closing the checkpoint room (EeScheduler.cpp)
 namespace legendia_shadow

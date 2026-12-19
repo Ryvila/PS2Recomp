@@ -29,7 +29,7 @@
 // 0x388e90 / 0x388f00). FUN_001486c0 and FUN_00148730 call it for all 112 pages, FUN_001487a0 for the pages of a
 // rectangle (FUN_001483b0: x0 >> 6, y0 >> 5, (x1 + 63) >> 6, (y1 + 31) >> 5). These three get their own markers
 // around the whole loop ("depth copy begin" / "end": source and destination page, FBMSK, the page rectangle); the PC
-// renderer copies all pages in one pass (gs/pc/fx/native_fx.cpp runDepthCopy). Inside, the library's own markers are left
+// renderer copies all pages in one pass (gs/pc/fx/fx_depth.cpp runDepthCopy). Inside, the library's own markers are left
 // out.
 //
 // The battle transition's star effect (FUN_001e4a10(strength, table, flag), every frame of the transition) is one
@@ -62,7 +62,7 @@
 //     (0, 0) ends as the maximum, over all pages, of ten positions inside the page ((0,1) (0,2) (0,4) (0,8) (1,0)
 //     (2,0) (4,0) (8,0) (16,0) (32,0)) and of |max of (32,16) - max of (0,16)| (the first fold reads the rows it
 //     writes). That pixel is all the effect reads.
-// The PC renderer runs each as one pass (gs/pc/fx/native_fx.cpp runStarBright, runBufferMax) and takes none of the
+// The PC renderer runs each as one pass (gs/pc/fx/fx_star.cpp runStarBright, fx_screen.cpp runBufferMax) and takes none of the
 // sprites between the markers.
 //
 // The battles' shadows. Every figure of a battle (party and enemies) throws a shadow on the ground: its own shape,
@@ -125,7 +125,7 @@
 // Here the three steps are one operation, kOpFieldShadow (hooks at 0x1C9860, before the steps' packets, and at
 // 0x1CA098, after them; the packets are checked word for word against the known ones and the nine copies' shifts
 // and alphas read from them): the renderer keeps the two small buffers as images of its own and runs the steps as
-// passes on them (gs/pc/fx/native_fx.cpp runFieldShadow), at the frame's resolution. Nothing is written to pages
+// passes on them (gs/pc/fx/fx_shadow.cpp runFieldShadow), at the frame's resolution. Nothing is written to pages
 // 0x1C0-0x1DF or to the 256-wide layout at 0x150, and nothing is read from them: what the game's draws picked up
 // from GS memory by accident (the first 32 rows of step 1, which came out as dark smears in the frame's last three
 // rows, and what lay under step 2's first draw) is not made since 2026-12-19.
@@ -142,7 +142,7 @@
 // from each other through GS memory, and step 3's test read copies of the frame.
 // Here the three steps are one operation, kOpHaze (hooks at 0x1F45B0, before step 1, and at 0x1F45C4, after step
 // 3): the renderer keeps the small picture as an image of its own, 256 x 224 at any resolution (what it holds has
-// no finer detail), and runs two passes (gs/pc/fx/native_fx.cpp runHaze). Nothing is written to the buffer at
+// no finer detail), and runs two passes (gs/pc/fx/fx_screen.cpp runHaze). Nothing is written to the buffer at
 // 0x150. The game still writes the packets of steps 1 and 3, which are dropped; step 2 writes nothing (as before).
 // The table is read here, from the packet FUN_0014a820 put it in.
 //
@@ -155,7 +155,7 @@
 // buffers lie in the pages of the shadows' buffer in other widths, so every picture wrote four targets back to GS
 // memory and loaded them again. Here it is one operation, kOpGlow, on images of the renderer's own (hooks after the
 // library's begin and at the delay slot of the call of FUN_0014aa20; the packets are checked by their size and
-// their source and dropped): gs/pc/fx/native_fx.cpp runGlow.
+// their source and dropped): gs/pc/fx/fx_screen.cpp runGlow.
 //
 // [legendia] The soft focus (FUN_001e0450: far things blurred, in fields and towns). The game: the frame's alpha
 // saved into the buffer at page 0 (FUN_00133fa0, eight strips of its 2D sprite code); a weight from the depth
@@ -174,7 +174,7 @@
 // buffer being drawn. In the PC renderer each strip took a copy of the frame first and ended a render pass.
 // Here it is one operation, kOpTint (hooks at 0x1493DC, after the library's begin, and at 0x1495E8, when the packet
 // is in the chain; the packet is checked against the known words and dropped; FIX 0x80 only): the renderer takes
-// one copy of the frame and writes every pixel's product in one pass (gs/pc/fx/native_fx.cpp runTint), cut off as
+// one copy of the frame and writes every pixel's product in one pass (gs/pc/fx/fx_screen.cpp runTint), cut off as
 // the GS cuts it: scenes that feed the frame back picture after picture show a rounding there.
 #include <cstdint>
 #include <cstdio>
@@ -683,7 +683,7 @@ namespace
 // function writes 224 sprites, one per 16 x 16 tile of the 256 x 224 buffer at page 0x150: the tile drawn over itself
 // as an 8-bit texture (the library's table n at page work - n - 1, sent by FUN_0014a820 / FUN_0014aae0) whose palette
 // is the tile's own pixels. Here nothing of that is written: one marker says "the wobble over that buffer through that
-// table", and the PC renderer runs it as one pass (gs/pc/fx/native_fx.cpp runWobble). The registers the sprites would
+// table", and the PC renderer runs it as one pass (gs/pc/fx/fx_screen.cpp runWobble). The registers the sprites would
 // leave (FRAME_1, TEX0_1, CLAMP_1, the palette buffer) are not left: both callers set theirs before they draw again.
 // The EE time is the function's own (it has one path), charged in one piece.
 // PS2X_FX_TAKE=0: the game's function. PS2X_FX_TAKE_CHECK=1: the game's function too, and its cost compared.

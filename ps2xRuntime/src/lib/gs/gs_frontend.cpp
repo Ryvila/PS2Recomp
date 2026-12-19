@@ -661,7 +661,7 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
 
 // [legendia] PS2X_GS_DUMP (see gs_frontend.h). The dump records what the GS receives, as GIF packets: the packets
 // themselves, and the few register writes and image uploads that reach it outside a packet, rebuilt as packets.
-uint64_t g_legendiaRawStreamHash = 1469598103934665603ull; // [legendia] [rawhash] (EeScheduler.cpp): the stream the renderer receives
+uint64_t g_legendiaRawStreamHash = 1469598103934665603ull; // [legendia] [rawhash] (EeSchedulerEvents.cpp): the stream the renderer receives
 // Only with the hash log on (PS2X_RAM_HASH_EVERY, as [gshash]): hashing every packet costs the feed thread ~3 %.
 static const bool g_legendiaRawHashOn = std::getenv("PS2X_RAM_HASH_EVERY") != nullptr;
 
@@ -792,7 +792,7 @@ namespace
 
     // A GIF packet as the GS received it: to the dump (transfer packet on GIF path index 2, path 3; paraLLEl-GS keeps a
     // tag state per path index) and to a backend that renders from the raw stream.
-    // [legendia] A frontend run inside a renderer's own thread (the PC renderer's, gs_parallel_backend.cpp) is not the
+    // [legendia] A frontend run inside a renderer's own thread (the PC renderer's, gs_parallel_worker.cpp) is not the
     // game's: it never forwards packets to the raw sink (that is the renderer itself) or writes the GS dump.
     thread_local bool t_innerFrontend = false;
 

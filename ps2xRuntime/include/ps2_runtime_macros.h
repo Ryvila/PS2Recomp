@@ -711,7 +711,7 @@ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
 // The _AT forms take the instruction's pc: it is stored to ctx only on the slow path (the runtime's Load/Store, which
 // read it for exceptions and the INTC spin detector) and for the store trace, so the generated code need not store
 // the pc before every load and store. RAM, then the scratchpad, are inline; everything else is a call.
-extern bool g_ps2WatchEnabled; // PS2X_WATCH (ps2_runtime.cpp)
+extern bool g_ps2WatchEnabled; // PS2X_WATCH (ps2_runtime_debug.cpp)
 void ps2WatchWrite(uint32_t addr, uint32_t size, uint64_t lo, uint64_t hi, const char *op, uint32_t pc,
                    const R5900Context *ctx);
 

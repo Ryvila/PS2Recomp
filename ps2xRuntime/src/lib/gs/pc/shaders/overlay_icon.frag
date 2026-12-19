@@ -1,5 +1,5 @@
 #version 450
-// [legendia] An icon over the presented frame (gs_parallel_backend.cpp, present: the random-encounters-off icon). Drawn
+// [legendia] An icon over the presented frame (gs_parallel_present.cpp, present: the random-encounters-off icon). Drawn
 // with pc_copy.vert's full triangle, the scissor on the icon's rectangle; blended over the frame by its alpha.
 layout(set = 0, binding = 0) uniform sampler2D icon;
 layout(push_constant) uniform Push

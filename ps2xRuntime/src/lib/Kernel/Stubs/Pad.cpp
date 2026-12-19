@@ -337,7 +337,7 @@ namespace ps2_stubs
             }
 
             {
-                // [legendia] Pad recording/replay (PS2X_PAD_RECORD / PS2X_PAD_REPLAY, see ps2_runtime.cpp).
+                // [legendia] Pad recording/replay (PS2X_PAD_RECORD / PS2X_PAD_REPLAY, see ps2_runtime_setup.cpp).
                 ps2x::iop::HostPadState host;
                 host.buttons = state.buttons;
                 host.rx = state.rx;

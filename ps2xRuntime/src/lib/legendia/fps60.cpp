@@ -161,7 +161,7 @@ static uint64_t s_tickTotal = 0;     // the 30 Hz ticks so far
 // tick, and they are the heaviest pictures the renderer gets: about 2400 sprites, one per letter, and 53 texture
 // uploads per frame (journal/performance.md, "The menus at 120"). Above 60 frames per second only the 3D scene needs
 // the high rate (the user, 2026-12-13), so while a menu reads its buttons (FUN_002ED0E0, once per tick) the frames
-// are 60 a second: legendiaFrameHalfRate is asked at the frame ticks (Kernel/EeScheduler.cpp).
+// are 60 a second: legendiaFrameHalfRate is asked at the frame ticks (Kernel/EeSchedulerEvents.cpp).
 static bool s_menuSeen = false;
 static uint64_t s_menuSeenTick = 0;
 void legendiaMenuFrameSeen()
