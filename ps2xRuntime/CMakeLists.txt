@@ -254,6 +254,7 @@ elseif(WIN32)
     include(ExternalProject)
 
     set(FFMPEG_PREBUILT_TAG "n7.1-241205")
+    # [legendia] (the libraries' names below, at /DELAYLOAD, are this version's)
     set(FFMPEG_PREBUILT_URL
         "https://github.com/System233/ffmpeg-msvc-prebuilt/releases/download/${FFMPEG_PREBUILT_TAG}/ffmpeg-${FFMPEG_PREBUILT_TAG}-lgpl-amd64-shared.zip")
 
@@ -478,11 +479,10 @@ target_include_directories(ps2EntryRunner PRIVATE "${PS2X_RUNNER_DIR}")
 set_target_properties(ps2EntryRunner PROPERTIES OUTPUT_NAME "TalesOfLegendia")
 # [legendia] FFmpeg's libraries are loaded when first called, so they and what they need can stay in a folder of their
 # own (bin, next to the program: legendia/stand_alone.cpp names it to Windows) and the program is alone in its folder.
-if(WIN32 AND MSVC AND PS2X_ENABLE_FFMPEG AND PS2X_FFMPEG_BIN_DIR)
-    file(GLOB PS2X_FFMPEG_DELAYED "${PS2X_FFMPEG_BIN_DIR}/avcodec-*.dll" "${PS2X_FFMPEG_BIN_DIR}/avutil-*.dll"
-         "${PS2X_FFMPEG_BIN_DIR}/swscale-*.dll" "${PS2X_FFMPEG_BIN_DIR}/avformat-*.dll" "${PS2X_FFMPEG_BIN_DIR}/swresample-*.dll")
-    foreach(PS2X_DLL ${PS2X_FFMPEG_DELAYED})
-        get_filename_component(PS2X_DLL_NAME "${PS2X_DLL}" NAME)
+if(WIN32 AND MSVC AND PS2X_ENABLE_FFMPEG)
+    # By name: the libraries are downloaded when the game is built, so they are not there to be listed when a new build
+    # folder is configured. The names are those of FFMPEG_PREBUILT_TAG above (n7.1) and change with it.
+    foreach(PS2X_DLL_NAME avcodec-61.dll avutil-59.dll swscale-8.dll avformat-61.dll swresample-5.dll)
         target_link_options(ps2EntryRunner PRIVATE "/DELAYLOAD:${PS2X_DLL_NAME}")
     endforeach()
     target_link_libraries(ps2EntryRunner PRIVATE delayimp)
