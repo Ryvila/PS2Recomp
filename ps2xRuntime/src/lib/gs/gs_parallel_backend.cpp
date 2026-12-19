@@ -221,6 +221,27 @@ namespace
                 if (out)
                     if (GsKeptPacket *const k = keptByContent(data, sizeBytes); k && uploadKept(*k, k->data.get(), sizeBytes))
                         return;
+                // PS2X_UPLOAD_WHY: what the uploads that come here as bytes are (not kept by version or content).
+                static const bool s_why = std::getenv("PS2X_UPLOAD_WHY") != nullptr;
+                if (s_why)
+                {
+                    static uint64_t s_n = 0, s_bytes = 0, s_kept = 0, s_part = 0, s_big = 0, s_small = 0;
+                    ++s_n;
+                    s_bytes += sizeBytes;
+                    const uint64_t px = static_cast<uint64_t>(m_transfer.trxreg.rrw) * m_transfer.trxreg.rrh;
+                    const bool whole = m_cursor.trxX == 0u && m_cursor.trxY == 0u && m_cursor.carry.empty() &&
+                                       px * gsupload::bitsPerPixel(m_transfer.bitbltbuf.dpsm) == static_cast<uint64_t>(sizeBytes) * 8u;
+                    if (t_gsKeptPacket) ++s_kept; else if (!whole) ++s_part; else if (sizeBytes > kContentMaxBytes) ++s_big; else ++s_small;
+                    if (s_n <= 100u || (s_n % 5000u) < 40u)
+                        std::fprintf(stderr, "[upload why] n=%llu dbp=%u dbw=%u psm=%x %ux%u at %d,%d bytes=%u cursor=%u,%u kept=%d whole=%d hash=%016llx\n",
+                                     static_cast<unsigned long long>(s_n), m_transfer.bitbltbuf.dbp, m_transfer.bitbltbuf.dbw, m_transfer.bitbltbuf.dpsm,
+                                     m_transfer.trxreg.rrw, m_transfer.trxreg.rrh, m_transfer.trxpos.dsax, m_transfer.trxpos.dsay, sizeBytes,
+                                     m_cursor.trxX, m_cursor.trxY, t_gsKeptPacket ? 1 : 0, whole ? 1 : 0, static_cast<unsigned long long>(XXH3_64bits(data, sizeBytes)));
+                    if ((s_n % 5000u) == 0u)
+                        std::fprintf(stderr, "[upload why] sum n=%llu MB=%llu inside a kept packet=%llu in parts=%llu whole over 64K=%llu whole small=%llu\n",
+                                     static_cast<unsigned long long>(s_n), static_cast<unsigned long long>(s_bytes >> 20), static_cast<unsigned long long>(s_kept),
+                                     static_cast<unsigned long long>(s_part), static_cast<unsigned long long>(s_big), static_cast<unsigned long long>(s_small));
+                }
                 const gsupload::Chunk c = m_cursor.next(m_transfer, data, sizeBytes);
                 m_builder.build(m_transfer, c, m_patch);
                 if (!out)
