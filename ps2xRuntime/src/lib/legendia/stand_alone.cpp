@@ -94,6 +94,31 @@ void legendiaLibraryFolder()
 #endif
 }
 
+#if defined(_WIN32)
+// A crash is written to the log: the exception, where it was (the module and the offset in it), and the address read
+// or written for an access violation.
+LONG WINAPI crashToLog(EXCEPTION_POINTERS *info)
+{
+    const EXCEPTION_RECORD *rec = info ? info->ExceptionRecord : nullptr;
+    if (rec)
+    {
+        HMODULE module = nullptr;
+        char name[MAX_PATH] = "?";
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               static_cast<LPCWSTR>(rec->ExceptionAddress), &module) && module)
+            GetModuleFileNameA(module, name, sizeof(name));
+        std::fprintf(stderr, "[crash] exception 0x%08lx at %p (%s + 0x%llx)", rec->ExceptionCode, rec->ExceptionAddress, name,
+                     static_cast<unsigned long long>(static_cast<const char *>(rec->ExceptionAddress) - reinterpret_cast<const char *>(module)));
+        if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2)
+            std::fprintf(stderr, ", %s address 0x%llx", rec->ExceptionInformation[0] ? "writing" : "reading",
+                         static_cast<unsigned long long>(rec->ExceptionInformation[1]));
+        std::fprintf(stderr, "\n");
+        std::fflush(stderr);
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+#endif
+
 // The program's own path (argv[0] may be a bare name).
 std::filesystem::path legendiaProgramPath(const char *argv0)
 {
@@ -119,16 +144,21 @@ void legendiaStandAlone(const std::filesystem::path &folder)
     {
         keepLog(folder);
         const std::string log = (folder / "log.txt").string();
-        if (std::freopen(log.c_str(), "w", stdout))
+        // Emptied first, then both streams opened to add at the end: they are two writers on one file, and one that
+        // wrote from its own place would write over the other's lines.
+        if (std::FILE *empty = std::fopen(log.c_str(), "w"))
+            std::fclose(empty);
+        if (std::freopen(log.c_str(), "a", stdout))
         {
             g_ownLog = true;
-#if defined(_WIN32)
-            _dup2(_fileno(stdout), _fileno(stderr) >= 0 ? _fileno(stderr) : 2);
-            if (_fileno(stderr) < 0)
-                (void)std::freopen(log.c_str(), "a", stderr);
-#endif
-            std::setvbuf(stdout, nullptr, _IOLBF, 4096);
+            (void)std::freopen(log.c_str(), "a", stderr);
+            // Unbuffered: the log is what there is to go by when the program ends without saying so (line buffering
+            // is whole-buffer buffering in the Microsoft C library, and a crash loses the buffer).
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
             std::setvbuf(stderr, nullptr, _IONBF, 0);
+#if defined(_WIN32)
+            SetUnhandledExceptionFilter(crashToLog);
+#endif
         }
     }
 }

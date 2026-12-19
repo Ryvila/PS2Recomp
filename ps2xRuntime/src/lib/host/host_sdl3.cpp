@@ -129,11 +129,13 @@ namespace host
     bool init(const char *title, int width, int height, bool headless)
     {
         g_headless = headless;
+        std::fprintf(stderr, "[host] starting SDL (video, gamepad)\n");
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
         {
             std::fprintf(stderr, "[host] SDL_Init failed: %s\n", SDL_GetError());
             return false;
         }
+        std::fprintf(stderr, "[host] SDL started (video driver %s)\n", SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "none");
         SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_VULKAN;
         if (headless)
             flags |= SDL_WINDOW_HIDDEN;
@@ -177,6 +179,7 @@ namespace host
             std::fprintf(stderr, "[host] SDL_CreateWindow failed: %s\n", SDL_GetError());
             return false;
         }
+        std::fprintf(stderr, "[host] window %dx%d\n", width, height);
         // Center the window with its frame inside the usable area (SDL centers the client area on the whole screen,
         // which can put the title bar above the top edge).
         if (haveUsable && (flags & SDL_WINDOW_FULLSCREEN) == 0)
