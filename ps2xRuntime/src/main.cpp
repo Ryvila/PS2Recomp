@@ -493,6 +493,7 @@ int main(int argc, char *argv[])
         {
             windowTitle += elfName;
         }
+        windowTitle = "Tales of Legendia"; // [legendia] the window and the taskbar show the game's name, not the file's
 
         PS2Runtime runtime;
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)

@@ -474,6 +474,16 @@ endif()
 
 target_include_directories(ps2EntryRunner PRIVATE "${PS2X_RUNNER_DIR}")
 
+# [legendia] The program's icon (the window, the taskbar, Explorer): PS2X_ICON names an .ico file made where the game is
+# built, from the game's own files (the repository holds none).
+set(PS2X_ICON "" CACHE FILEPATH "An .ico file for ps2EntryRunner (Windows)")
+if(WIN32 AND PS2X_ICON AND EXISTS "${PS2X_ICON}")
+    enable_language(RC)
+    file(TO_CMAKE_PATH "${PS2X_ICON}" PS2X_ICON_PATH)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ps2x_icon.rc" "1 ICON \"${PS2X_ICON_PATH}\"\n")
+    target_sources(ps2EntryRunner PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ps2x_icon.rc")
+endif()
+
 if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
     set_target_properties(ps2EntryRunner PROPERTIES
         UNITY_BUILD ON
