@@ -15,6 +15,7 @@
 #endif
 
 void legendiaRememberWindow();
+void legendiaStandAloneEnd();
 
 namespace legendia::pc_settings
 {
@@ -30,6 +31,7 @@ namespace legendia::pc_settings
         std::fflush(stderr);
         if (std::getenv("LEGENDIA_LAUNCHER"))
             std::_Exit(77);
+        legendiaStandAloneEnd(); // (a session the program records itself: its log into the recording)
 #if defined(_WIN32)
         for (const std::string &name : g_legendiaSettingsOptions)
             _putenv_s(name.c_str(), "");

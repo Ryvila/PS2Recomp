@@ -22,6 +22,12 @@
 
 extern std::string g_legendiaIniPath;                      // [legendia] defined below
 extern std::vector<std::string> g_legendiaSettingsOptions;
+// [legendia] The program on its own (legendia/stand_alone.cpp).
+void legendiaLibraryFolder();
+std::filesystem::path legendiaProgramPath(const char *argv0);
+void legendiaStandAlone(const std::filesystem::path &folder);
+void legendiaStandAloneRecord();
+void legendiaStandAloneEnd();
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -151,7 +157,8 @@ namespace
     // [legendia] legendia.ini: the player's settings, next to the exe or in the folder above it (the play folder
     // keeps the exe in bin\). Each setting becomes the runtime's own option (an environment variable) unless that is
     // already set, so test scripts keep working. Unknown keys are reported and ignored.
-    //   [game]     data = <folder with SLUS_212.01>      (used when no ELF is given on the command line)
+    //   [game]     data = <folder with SLUS_212.01>      (used when no ELF is given on the command line; relative to
+    //                                                       the ini's folder; an install's is "data", next to the ini)
     //   [graphics] resolution = 1|2|4                     (2/4: double/quadruple internal resolution, 4x/16x SSAA;
     //                                                       turns no_interlace on)
     //              window = WIDTHxHEIGHT, fullscreen = 0|1 (the window's start size; empty: as large as fits;
@@ -206,7 +213,7 @@ namespace
     {
         std::vector<std::filesystem::path> candidates;
         std::error_code error;
-        const std::filesystem::path exe = std::filesystem::absolute(argv0 ? argv0 : "", error);
+        const std::filesystem::path exe = legendiaProgramPath(argv0);
         if (!error && !exe.empty())
         {
             candidates.push_back(exe.parent_path() / "legendia.ini");
@@ -226,6 +233,10 @@ namespace
         g_legendiaIniPath = (file.empty() ? candidates.front() : file).string();
         if (file.empty())
             return;
+        // [legendia] The file is the program's own (next to it, or one folder above): its folder is the game folder.
+        if (!exe.empty() && (file == candidates[0] || file == candidates[1]))
+            legendiaStandAlone(file.parent_path());
+        bool record = false;
         std::ifstream in(file);
         std::string line;
         std::string section;
@@ -251,7 +262,12 @@ namespace
             std::ranges::transform(key, key.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             const std::string name = section + "." + key;
             if (name == "game.data")
+            {
+                // (a relative folder is the ini's: "data = data" lets the whole game folder be moved or copied)
                 g_settingsDataFolder = std::filesystem::path(value);
+                if (!value.empty() && g_settingsDataFolder.is_relative())
+                    g_settingsDataFolder = file.parent_path() / g_settingsDataFolder;
+            }
             else if (name == "graphics.resolution")
                 resolution = std::atoi(value.c_str());
             else if (name == "graphics.antialiasing")
@@ -365,11 +381,19 @@ namespace
             }
             else if (name == "recording.record")
             {
-                // (read by Play.bat: whether the session is recorded in recordings)
+                // (whether the session is recorded in recordings: by the start program or Play.bat, or below)
+                record = std::atoi(value.c_str()) != 0;
             }
             else
                 std::cerr << "[settings] unknown setting " << name << " in " << file.string() << std::endl;
         }
+        if (record)
+            legendiaStandAloneRecord();
+        // [legendia] Without data = (or with a folder that is not there any more, a game folder that was moved): the
+        // data folder an install has next to the file.
+        if (std::error_code ec; g_settingsDataFolder.empty() || !std::filesystem::exists(g_settingsDataFolder / "SLUS_212.01", ec))
+            if (std::filesystem::exists(file.parent_path() / "data" / "SLUS_212.01", ec))
+                g_settingsDataFolder = file.parent_path() / "data";
         // [legendia] The window: without window = in legendia.ini, as large as fits the screen above the taskbar, in the
         // picture's shape (16:9 with widescreen, 4:3 without).
         {
@@ -470,6 +494,7 @@ int main(int argc, char *argv[])
     redirectStdioToLogcat();
 #endif
     setupTerminateLogger();
+    legendiaLibraryFolder();
     applySettings(argc >= 1 ? argv[0] : nullptr);
 
     try
@@ -529,6 +554,7 @@ int main(int argc, char *argv[])
         }
 
         runtime.run();
+        legendiaStandAloneEnd();
 
 #ifdef _DEBUG
         ps2_log::print_saved_location();
