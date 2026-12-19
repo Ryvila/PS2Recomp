@@ -28,6 +28,11 @@ std::filesystem::path legendiaProgramPath(const char *argv0);
 void legendiaStandAlone(const std::filesystem::path &folder);
 void legendiaStandAloneRecord();
 void legendiaStandAloneEnd();
+namespace texrep // (lib/gs/pc/texpack/mip_chain.h)
+{
+    std::string mipCacheFolder();
+    size_t preparePack(const std::string &packFolder, const std::string &cacheFolder, void (*progress)(size_t, size_t));
+}
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -496,6 +501,24 @@ int main(int argc, char *argv[])
     setupTerminateLogger();
     legendiaLibraryFolder();
     applySettings(argc >= 1 ? argv[0] : nullptr);
+    // [legendia] --prepare-texture-pack: the smaller levels of every image of the texture pack legendia.ini names are
+    // made and kept now (texpack/mip_chain.h), so no session has to make them while the game runs. The start program
+    // runs this when it installs a pack. No window; the progress goes to the log.
+    if (argc >= 2 && argv[1] && std::string(argv[1]) == "--prepare-texture-pack")
+    {
+        const char *pack = std::getenv("PS2X_TEX_REPLACE");
+        const std::string folder = texrep::mipCacheFolder();
+        if (!pack || !pack[0] || folder.empty())
+        {
+            std::fprintf(stderr, "[texrep] no texture pack to prepare (%s)\n", !pack || !pack[0] ? "legendia.ini names none" : "the cache folder cannot be made");
+            return 1;
+        }
+        const size_t made = texrep::preparePack(pack, folder, [](size_t done, size_t total)
+                                                { std::fprintf(stderr, "[texrep] prepared %zu of %zu\n", done, total); });
+        std::fprintf(stderr, "[texrep] the pack is prepared (%zu images' levels made now)\n", made);
+        legendiaStandAloneEnd();
+        return 0;
+    }
 
     try
     {

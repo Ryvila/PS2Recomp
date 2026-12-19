@@ -6,12 +6,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
+#include <cstdio>
+#include <filesystem>
 
 namespace texrep
 {
@@ -258,5 +261,156 @@ void buildMips(Image &img)
             img.minAlpha = std::min(img.minAlpha, imageMinAlpha(low));
         }
     }
+}
+
+namespace
+{
+    // The kept levels' file: this header, then the levels below level 0 as buildMips left them in the image's data.
+    // A change to what buildMips or the block packing gives must raise the version (the old files are then made
+    // anew).
+    constexpr uint32_t kMipCacheMagic = 0x504D4C54u; // "TLMP"
+    constexpr uint32_t kMipCacheVersion = 1u;
+    struct MipFileHeader
+    {
+        uint32_t magic, version, vkFormat, width, height, levels;
+        int32_t minAlpha;
+        uint32_t pad;
+        uint64_t sourceSize, sourceHash, bytes; // (level 0's data: its size and XXH3)
+    };
+    // The sizes buildMips gives the levels below level 0 (the same halving, down to 4 texels on the shorter side).
+    size_t lowerLevels(const Image &img, std::vector<size_t> &offsets)
+    {
+        const uint32_t bb = blockBytes(img.vkFormat);
+        if (bb == 0u && img.vkFormat != 37u && img.vkFormat != 44u)
+            return 0;
+        size_t total = 0;
+        uint32_t w = img.width, h = img.height;
+        while (std::min(w, h) >= 8u)
+        {
+            w >>= 1;
+            h >>= 1;
+            offsets.push_back(img.data.size() + total);
+            total += bb ? static_cast<size_t>((w + 3u) / 4u) * ((h + 3u) / 4u) * bb : static_cast<size_t>(w) * h * 4u;
+        }
+        return total;
+    }
+} // namespace
+
+bool loadPrepared(const std::string &path, bool mips, const std::string &cacheFolder, Image &img, std::string &why, bool &kept)
+{
+    kept = false;
+    if (!loadImageFile(path, img, why))
+        return false;
+    if (!mips || img.levels != 1u)
+        return true;
+    std::vector<size_t> offsets;
+    const size_t lower = lowerLevels(img, offsets);
+    if (lower == 0u)
+        return true;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path source(path);
+    MipFileHeader want{};
+    fs::path file;
+    if (!cacheFolder.empty())
+    {
+        want.magic = kMipCacheMagic;
+        want.version = kMipCacheVersion;
+        want.vkFormat = img.vkFormat;
+        want.width = img.width;
+        want.height = img.height;
+        want.levels = static_cast<uint32_t>(offsets.size());
+        // By what the image holds, not by where or when its file was written: a game folder copied to another
+        // computer keeps its levels, and a pack's new image of the same name gets new ones.
+        want.sourceSize = img.data.size();
+        want.sourceHash = XXH3_64bits(img.data.data(), img.data.size());
+        want.bytes = lower;
+        file = fs::path(cacheFolder) / (source.stem().string() + ".mip");
+        if (std::FILE *f = std::fopen(file.string().c_str(), "rb"))
+        {
+            MipFileHeader have{};
+            const size_t level0 = img.data.size();
+            bool ok = std::fread(&have, sizeof(have), 1, f) == 1u;
+            want.minAlpha = have.minAlpha; // (the one thing the file tells; the rest must be as asked)
+            ok = ok && std::memcmp(&have, &want, sizeof(have)) == 0 && have.minAlpha >= 0 && have.minAlpha <= img.minAlpha;
+            if (ok)
+            {
+                img.data.resize(level0 + lower);
+                ok = std::fread(img.data.data() + level0, 1, lower, f) == lower && std::fgetc(f) == EOF;
+            }
+            std::fclose(f);
+            if (ok)
+            {
+                img.offsets.insert(img.offsets.end(), offsets.begin(), offsets.end());
+                img.levels += static_cast<uint32_t>(offsets.size());
+                img.minAlpha = have.minAlpha;
+                kept = true;
+                return true;
+            }
+            img.data.resize(level0); // (a file of another version or image, or a broken one: made anew below)
+        }
+    }
+    const size_t level0 = img.data.size();
+    buildMips(img);
+    if (!file.empty() && img.levels == 1u + offsets.size() && img.data.size() == level0 + lower)
+    {
+        // Written under another name and renamed, so a file that is there is whole (two loader threads, or a session
+        // that ended in the middle).
+        want.minAlpha = img.minAlpha;
+        const fs::path tmp = fs::path(file.string() + "." + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + ".tmp");
+        if (std::FILE *f = std::fopen(tmp.string().c_str(), "wb"))
+        {
+            const bool ok = std::fwrite(&want, sizeof(want), 1, f) == 1u && std::fwrite(img.data.data() + level0, 1, lower, f) == lower;
+            if (std::fclose(f) == 0 && ok)
+                fs::rename(tmp, file, ec);
+            else
+                ec = std::make_error_code(std::errc::io_error);
+            if (ec)
+                fs::remove(tmp, ec);
+        }
+    }
+    return true;
+}
+
+std::string mipCacheFolder()
+{
+    std::error_code ec;
+    const std::filesystem::path folder = std::filesystem::current_path(ec) / "cache" / "texpack";
+    std::filesystem::create_directories(folder, ec);
+    return ec ? std::string() : folder.string();
+}
+
+size_t preparePack(const std::string &packFolder, const std::string &cacheFolder, void (*progress)(size_t, size_t))
+{
+    Pack pack;
+    pack.load(packFolder);
+    std::vector<const std::string *> paths;
+    for (const auto &f : pack.files)
+        paths.push_back(&f.second);
+    std::atomic<size_t> next{0}, made{0}, done{0};
+    auto work = [&]
+    {
+        for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < paths.size();)
+        {
+            Image img;
+            std::string why;
+            bool kept = false;
+            if (loadPrepared(*paths[i], true, cacheFolder, img, why, kept) && !kept && img.levels > 1u)
+                made.fetch_add(1, std::memory_order_relaxed);
+            done.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+    std::vector<std::thread> threads;
+    for (unsigned i = 0, n = std::max(std::thread::hardware_concurrency(), 2u) - 1u; i < n; ++i)
+        threads.emplace_back(work);
+    while (done.load(std::memory_order_relaxed) < paths.size())
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        if (progress)
+            progress(done.load(std::memory_order_relaxed), paths.size());
+    }
+    for (std::thread &t : threads)
+        t.join();
+    return made.load();
 }
 } // namespace texrep

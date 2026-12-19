@@ -28,6 +28,10 @@ void Renderer::trTakeOne(texrep::Loader::Done &d)
     {
         TrImage &ti = trImages[d.name];
         ++namedGen; // (the names were given what stood in for it)
+        if (trLog && d.asked != std::chrono::steady_clock::time_point{})
+            std::fprintf(trLog, "took %s %ux%u %zu KB: queued %.2f ms, read %.2f ms (%s), prepare %.2f ms, taken after %.2f ms\n", texrep::formatName(d.name).c_str(),
+                         d.img.width, d.img.height, d.bytes / 1024u, d.msQueued, d.msRead, d.kept ? "levels kept" : "levels made", d.msPrepare,
+                         std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - d.asked).count());
         if (!d.ok)
         {
             ti.state = 3;
@@ -67,6 +71,8 @@ void Renderer::trTakeOne(texrep::Loader::Done &d)
             ti.lastUse = ++trUseClock;
             trBytes += ti.bytes;
             count("texrep: images loaded");
+            if (d.img.levels > 1u)
+                count(d.kept ? "texrep: images' smaller levels read from the kept files" : "texrep: images' smaller levels made (or the file's own)");
             if (trBytes > g_pcEnv_PS2X_TEX_REPLACE_BUDGET)
                 trEvict();
         }
@@ -105,6 +111,9 @@ void Renderer::trStage(Vulkan::Device &dev, texrep::Loader::Done &d, unsigned th
     layout.build_buffer_image_copies(staged.blits);
     if (threadIndex != ~0u)
     {
+        // One loader thread at a time: they share the one thread index (its command pool) Granite gave the loader.
+        static std::mutex one;
+        std::lock_guard<std::mutex> g(one);
         Util::register_thread_index(threadIndex); // (this thread's index for Granite's command pools)
         Vulkan::ImageCreateInfo info = Vulkan::ImageCreateInfo::immutable_2d_image(img.width, img.height, static_cast<VkFormat>(img.vkFormat));
         info.levels = img.levels;
@@ -299,9 +308,12 @@ void Renderer::trOpen()
     if (!trLoaded)
     {
         trLoaded = true;
+        trLoader.mips = texFilter() != 0;
         if (!g_pcEnv_PS2X_TEX_REPLACE_NO_STAGE)
-            trLoader.mips = texFilter() != 0;
             trLoader.prepare = [dev = &device, ti = trThreadIndex](texrep::Loader::Done &d) { trStage(*dev, d, ti); };
+        // The images' smaller levels are kept next to the pipeline cache.
+        if (!g_pcEnv_PS2X_TEX_REPLACE_NO_KEEP)
+            trLoader.cacheFolder = texrep::mipCacheFolder();
         const auto t0 = std::chrono::steady_clock::now();
         trPack.load(g_pcEnv_PS2X_TEX_REPLACE);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -319,9 +331,7 @@ void Renderer::trRequest(const texrep::Name &n, TrImage &ti)
     {
         texrep::Loader::Done d;
         d.name = n;
-        d.ok = texrep::loadDds(trPack.files.find(n)->second, d.img, d.why);
-        if (d.ok && texFilter() != 0)
-            texrep::buildMips(d.img);
+        d.ok = texrep::loadPrepared(trPack.files.find(n)->second, trLoader.mips, trLoader.cacheFolder, d.img, d.why, d.kept);
         d.bytes = d.img.bytes();
         if (d.ok && trLoader.prepare)
         {

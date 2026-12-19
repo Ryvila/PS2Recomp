@@ -690,8 +690,8 @@ namespace texrep
         return ok;
     }
 
-    // Reads the files on its own thread (the renderer's thread only takes the finished images): requests in, images
-    // out. `ready` tells the renderer without a lock that something finished.
+    // Reads the files on its own threads (the renderer's thread only takes the finished images): requests in, images
+    // out, in the order they finish. `ready` tells the renderer without a lock that something finished.
     class Loader
     {
     public:
@@ -701,6 +701,9 @@ namespace texrep
             bool ok = false;
             Image img;
             std::string why;
+            float msQueued = 0, msRead = 0, msPrepare = 0; // waiting for a loader thread; the file(s) and levels; `prepare` (PS2X_TEX_REPLACE_LOG)
+            std::chrono::steady_clock::time_point asked{};
+            bool kept = false;           // its smaller levels were read from the kept file (loadPrepared), not made
             size_t bytes = 0;            // the image's size (img.data may be let go once `gpu` holds it)
             std::shared_ptr<void> gpu;   // what `prepare` made of it on the loader thread (the renderer's upload)
         };
@@ -708,6 +711,7 @@ namespace texrep
         // upload there (the copy into a staging buffer), so its own thread only records the transfer.
         std::function<void(Done &)> prepare;
         bool mips = false; // an image with one level gets its smaller ones (mip_chain.h; set before the first request)
+        std::string cacheFolder; // where those levels are kept between sessions (loadPrepared; set before the first request)
         ~Loader()
         {
             {
@@ -715,16 +719,19 @@ namespace texrep
                 stop = true;
             }
             cv.notify_all();
-            if (th.joinable())
-                th.join();
+            for (std::thread &t : threads)
+                t.join();
         }
         void request(const Name &n, const std::string &path)
         {
             {
                 std::lock_guard<std::mutex> g(mu);
-                if (!th.joinable())
-                    th = std::thread([this] { run(); });
-                in.push_back({n, path});
+                // A few threads, so a screen of new images is read side by side (a file's read waits on the disk, and a
+                // new image's levels on the processor): a quarter of the cores, at least one and at most four.
+                if (threads.empty())
+                    for (unsigned i = 0, n = std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 4u); i < n; ++i)
+                        threads.emplace_back([this] { run(); });
+                in.push_back({n, path, std::chrono::steady_clock::now()});
             }
             cv.notify_one();
         }
@@ -754,7 +761,7 @@ namespace texrep
         {
             for (;;)
             {
-                std::pair<Name, std::string> job;
+                Job job;
                 {
                     std::unique_lock<std::mutex> g(mu);
                     cv.wait(g, [&] { return stop || !in.empty(); });
@@ -764,15 +771,21 @@ namespace texrep
                     in.pop_front();
                 }
                 Done d;
-                d.name = job.first;
-                d.ok = loadImageFile(job.second, d.img, d.why);
+                auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b)
+                { return std::chrono::duration<float, std::milli>(b - a).count(); };
+                const auto t0 = std::chrono::steady_clock::now();
+                d.name = job.name;
+                d.asked = job.asked;
+                d.msQueued = ms(job.asked, t0);
+                d.ok = loadPrepared(job.path, mips, cacheFolder, d.img, d.why, d.kept);
                 if (!d.ok)
-                    d.why = job.second + ": " + d.why;
-                else if (mips)
-                    buildMips(d.img);
+                    d.why = job.path + ": " + d.why;
                 d.bytes = d.img.bytes();
+                const auto t1 = std::chrono::steady_clock::now();
+                d.msRead = ms(t0, t1);
                 if (d.ok && prepare)
                     prepare(d);
+                d.msPrepare = ms(t1, std::chrono::steady_clock::now());
                 {
                     std::lock_guard<std::mutex> g(mu);
                     done.push_back(std::move(d));
@@ -784,9 +797,15 @@ namespace texrep
         std::mutex mu;
         std::condition_variable cv;
         std::condition_variable doneCv;
-        std::deque<std::pair<Name, std::string>> in;
+        struct Job
+        {
+            Name name;
+            std::string path;
+            std::chrono::steady_clock::time_point asked;
+        };
+        std::deque<Job> in;
         std::vector<Done> done;
-        std::thread th;
+        std::vector<std::thread> threads;
         bool stop = false;
     };
 } // namespace texrep
