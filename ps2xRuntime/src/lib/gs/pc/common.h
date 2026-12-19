@@ -231,6 +231,9 @@ inline const bool g_pcEnv_PS2X_TEX_REPLACE_NO_STAGE = std::getenv("PS2X_TEX_REPL
 // that appears (a portrait in a menu) is then drawn from its first frame with the pack's image, not the original for a
 // frame and then the replacement; past the budget the original is drawn until the image is there, as before.
 inline const double g_pcEnv_PS2X_TEX_REPLACE_WAIT_MS = std::getenv("PS2X_TEX_REPLACE_WAIT_MS") ? std::atof(std::getenv("PS2X_TEX_REPLACE_WAIT_MS")) : 4.0;
+// [legendia] How long the picture before may stay when a frame was drawn without a replacement it had asked for (ms; 0:
+// such a frame is shown as it is).
+inline const double g_pcEnv_PS2X_TEX_REPLACE_HOLD_MS = std::getenv("PS2X_TEX_REPLACE_HOLD_MS") ? std::atof(std::getenv("PS2X_TEX_REPLACE_HOLD_MS")) : 50.0;
 inline const bool g_pcEnv_PS2X_TEX_REPLACE_SYNC = std::getenv("PS2X_TEX_REPLACE_SYNC") != nullptr; // tests: load a replacement at once (no loader thread)
 inline const uint64_t g_pcEnv_PS2X_TEX_REPLACE_BUDGET = std::getenv("PS2X_TEX_REPLACE_BUDGET_MB") ? std::strtoull(std::getenv("PS2X_TEX_REPLACE_BUDGET_MB"), nullptr, 10) << 20 : 4096ull << 20; // the replacement images' GPU memory
 inline const char *const g_pcEnv_PS2X_TEX_REPLACE_LOG = std::getenv("PS2X_TEX_REPLACE_LOG"); // the names seen, with hit or miss, one line each

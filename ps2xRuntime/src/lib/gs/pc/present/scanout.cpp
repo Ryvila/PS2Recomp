@@ -9,6 +9,24 @@ Vulkan::ImageHandle Renderer::scanout(uint64_t pmode, uint64_t dispfb1, uint64_t
     // [legendia] A frame: the learns due now take effect (learnFrames).
     ++frameCount;
     trWaitLeftMs = g_pcEnv_PS2X_TEX_REPLACE_WAIT_MS;
+    // [legendia] The frame was drawn without a pack's image it had asked for (trShort): the picture before stays.
+    if (trLoader.ready.load(std::memory_order_acquire) != 0u)
+        trTakeLoaded();
+    const bool shortFrame = trShort;
+    trShort = trAsked != 0u; // (what has not come yet may be drawn before it does, by a draw that asks for nothing)
+    bool hold = false;
+    if (!shortFrame)
+        trHoldSpent = trHolding = false;
+    else if (!trHoldSpent && g_pcEnv_PS2X_TEX_REPLACE_HOLD_MS > 0.0)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (!trHolding)
+            trHeldSince = now;
+        trHolding = true;
+        hold = std::chrono::duration<double, std::milli>(now - trHeldSince).count() < g_pcEnv_PS2X_TEX_REPLACE_HOLD_MS;
+        trHoldSpent = !hold;
+    }
+    count(hold ? "texrep: frames not shown (an image had not come)" : shortFrame ? "texrep: frames shown without an image asked for" : "texrep: frames whole");
     learnDue();
     // The read circuit: 1 when enabled (PMODE.EN1), else 2. (Merging both circuits is not done.)
     const bool en1 = (pmode & 1u) != 0u, en2 = (pmode & 2u) != 0u;
@@ -46,6 +64,7 @@ Vulkan::ImageHandle Renderer::scanout(uint64_t pmode, uint64_t dispfb1, uint64_t
     ensureCmd();
     if (!scanoutImage || scanoutImage->get_width() != w * scale || scanoutImage->get_height() != h * scale)
     {
+        hold = false; // (no picture before of this size)
         auto info = Vulkan::ImageCreateInfo::render_target(w * scale, h * scale, VK_FORMAT_R8G8B8A8_UNORM);
         info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         info.initial_layout = VK_IMAGE_LAYOUT_GENERAL;
@@ -58,7 +77,7 @@ Vulkan::ImageHandle Renderer::scanout(uint64_t pmode, uint64_t dispfb1, uint64_t
     auditOp("scanout copy", t->fbp);
     auditImage(t->image.get(), VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
     auditImage(scanoutImage.get(), VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    if (cw && ch)
+    if (cw && ch && !hold)
         cmd->copy_image(*scanoutImage, *t->image, {0, 0, 0}, {static_cast<int32_t>(sx * scale), static_cast<int32_t>(sy * scale), 0},
                         {cw * scale, ch * scale, 1},
                         {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1});

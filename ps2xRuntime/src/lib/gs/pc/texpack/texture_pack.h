@@ -548,13 +548,22 @@ namespace texrep
     // DDS files as the packs have them: BC1 (DXT1), BC3 (DXT5), BC7 (DX10 98/99), 32-bit RGBA or BGRA.
     inline bool loadDds(const std::string &path, Image &img, std::string &why)
     {
-        std::ifstream f(std::filesystem::path(path), std::ios::binary);
-        if (!f)
+        // The whole file in one read (an iterator over the stream took a call per byte: 17 ms for a 2048 x 2048 image).
+        std::vector<uint8_t> b;
         {
-            why = "cannot open";
-            return false;
+            const std::filesystem::path p(path);
+            std::error_code ec;
+            const uintmax_t size = std::filesystem::file_size(p, ec);
+            std::ifstream f(p, std::ios::binary);
+            if (ec || !f)
+            {
+                why = "cannot open";
+                return false;
+            }
+            b.resize(static_cast<size_t>(size));
+            f.read(reinterpret_cast<char *>(b.data()), static_cast<std::streamsize>(b.size()));
+            b.resize(static_cast<size_t>(std::max<std::streamsize>(f.gcount(), 0)));
         }
-        std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         auto u32 = [&](size_t o) { uint32_t v = 0; if (o + 4 <= b.size()) std::memcpy(&v, b.data() + o, 4); return v; };
         if (b.size() < 128 || u32(0) != 0x20534444u)
         {
@@ -648,7 +657,9 @@ namespace texrep
             why = "truncated";
             return false;
         }
-        img.data.assign(b.begin() + static_cast<std::ptrdiff_t>(off), b.begin() + static_cast<std::ptrdiff_t>(off + total));
+        b.erase(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(off)); // (the levels, in the buffer they were read into)
+        b.resize(total);
+        img.data = std::move(b);
         img.minAlpha = imageMinAlpha(img);
         return true;
     }

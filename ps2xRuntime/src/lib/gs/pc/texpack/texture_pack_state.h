@@ -97,6 +97,15 @@ struct TexturePackState
 
     // The wait budget left in this frame (trWaitFirst; reset by scanout).
     double trWaitLeftMs = g_pcEnv_PS2X_TEX_REPLACE_WAIT_MS;
+    // A frame drawn while an image asked for had not come (the wait's budget ran out): the original stood in its place,
+    // and a pack's image may be laid out differently (a portrait of another width). Such a frame is not shown: the
+    // picture before stays (Renderer::scanout) until the images are there, for at most PS2X_TEX_REPLACE_HOLD_MS, and
+    // not again before a whole frame has been shown (a place that streams new images in shows them as they come).
+    uint32_t trAsked = 0;    // images asked of the loader thread and not taken yet
+    bool trShort = false;    // this frame is such a frame
+    bool trHoldSpent = false; // the hold ran out, and no whole frame has been shown since
+    bool trHolding = false;
+    std::chrono::steady_clock::time_point trHeldSince{};
 
     std::vector<texrep::Loader::Done> trDone;
 

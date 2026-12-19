@@ -1248,19 +1248,25 @@ public:
     void trWaitFirst(const texrep::Name &n)
     {
         if (trWaitLeftMs <= 0.0)
+        {
+            trShort = true;
             return;
+        }
         const auto t0 = std::chrono::steady_clock::now();
         const bool got = trLoader.waitFor(n, t0 + std::chrono::microseconds(static_cast<int64_t>(trWaitLeftMs * 1000.0)));
         trWaitLeftMs -= std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         count(got ? "texrep: first images waited for" : "texrep: first images not ready within the wait");
         if (got)
             trTakeLoaded();
+        else
+            trShort = true;
     }
 
     void trTakeLoaded()
     {
         trDone.clear();
         trLoader.take(trDone);
+        trAsked -= std::min(trAsked, static_cast<uint32_t>(trDone.size()));
         for (auto &d : trDone)
             trTakeOne(d);
         trDone.clear();

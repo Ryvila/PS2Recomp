@@ -336,6 +336,7 @@ void Renderer::trRequest(const texrep::Name &n, TrImage &ti)
     else
     {
         trLoader.request(n, trPack.files.find(n)->second);
+        ++trAsked;
         trWaitFirst(n);
     }
 }
