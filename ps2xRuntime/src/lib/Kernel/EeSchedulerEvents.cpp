@@ -502,7 +502,7 @@ void EeScheduler::processEvent(const EeEvent &event)
                 {
                     extern uint64_t g_legendiaGsStreamHash;
                     std::fprintf(stderr, "[gshash] vblank=%llu hash=%016llx\n", static_cast<unsigned long long>(tick), g_legendiaGsStreamHash);
-                    extern uint64_t g_legendiaRawStreamHash; // [legendia] the stream the renderer received (gs_frontend.cpp)
+                    extern uint64_t g_legendiaRawStreamHash; // [legendia] the stream the renderer received (gs_frontend_dump.cpp)
                     std::fprintf(stderr, "[rawhash] vblank=%llu hash=%016llx\n", static_cast<unsigned long long>(tick), g_legendiaRawStreamHash);
                 }
                 if ((tick & 1u) != 0u)

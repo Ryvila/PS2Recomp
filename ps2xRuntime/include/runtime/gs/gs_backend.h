@@ -152,7 +152,7 @@ public:
         (void)sizeBytes;
     }
     virtual void EndModelGroup() {}
-    // A material the frontend knows (gs_frontend.cpp "Materials"): DefineModelMaterial gives the calls a group of it
+    // A material the frontend knows (gs_frontend_model.cpp "Materials"): DefineModelMaterial gives the calls a group of it
     // makes between SubmitModelGroup and EndModelGroup (GSModelMaterialOp), and SubmitModelMaterial is a whole group
     // of it in one call: the group, those calls with the state generations counted from genBase, the end.
     virtual bool WantsModelMaterials() const { return false; }

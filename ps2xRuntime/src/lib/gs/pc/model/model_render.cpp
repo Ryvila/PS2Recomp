@@ -6,7 +6,7 @@
 #include <atomic>
 #include <cmath>
 
-extern std::atomic<uint32_t> g_legendiaModelPoolGen; // (vu/ps2_vu1_core.cpp: a new pool empties the slot table)
+extern std::atomic<uint32_t> g_legendiaModelPoolGen; // (vu/ps2_vu1_model.cpp: a new pool empties the slot table)
 
 namespace ps2x::pc_renderer
 {

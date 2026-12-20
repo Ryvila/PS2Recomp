@@ -269,7 +269,7 @@ void GSPcBackend::SubmitModelDraw(const GSDrawState &state, uint64_t stateGen, u
     Impl::ScopeTime t_(*m, "time ns: entry Submit (incl.)");
     m->submitModelFirst(state, stateGen, passAndFog);
 }
-// [legendia] A material the frontend knows (gs_frontend.cpp "Materials"): its group's calls kept here, and a group of
+// [legendia] A material the frontend knows (gs_frontend_model.cpp "Materials"): its group's calls kept here, and a group of
 // it as one call. The renderer sees what it saw when each of them came as a call of its own.
 void GSPcBackend::DefineModelMaterial(uint32_t id, const void *ops, uint32_t sizeBytes)
 {

@@ -16,7 +16,7 @@
 #include <thread>
 #include <vector>
 
-void legendiaShadowRawPacket(const uint8_t *data, uint32_t sizeBytes); // gs_frontend.cpp
+void legendiaShadowRawPacket(const uint8_t *data, uint32_t sizeBytes); // gs_frontend_dump.cpp
 
 extern std::atomic<uint64_t> g_shadowBusyNs, g_shadowFullWaitNs, g_shadowQueueMax; // legendia/frame_interpolation/interpolation.cpp
 

@@ -385,6 +385,10 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_audio_stream.cpp
     src/lib/gs/ps2_gs_memory.cpp
     src/lib/gs/gs_frontend.cpp
+    src/lib/gs/gs_frontend_display.cpp
+    src/lib/gs/gs_frontend_dump.cpp
+    src/lib/gs/gs_frontend_model.cpp
+    src/lib/gs/gs_frontend_text.cpp
     src/lib/gs/gs_cpu_backend.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_memory.cpp
@@ -412,6 +416,9 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_runtime_debug.cpp
     src/lib/ps2_vif1_interpreter.cpp
     src/lib/vu/ps2_vu1_core.cpp
+    src/lib/vu/ps2_vu1_decode.cpp
+    src/lib/vu/ps2_vu1_xgkick.cpp
+    src/lib/vu/ps2_vu1_model.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
     src/lib/vu/ps2_vu1_compiled.cpp

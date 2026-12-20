@@ -189,7 +189,7 @@ private:
     void defineModelMesh(uint32_t slot, uint32_t n, const uint8_t *words);
     std::vector<float> m_modelMatrices; // the chain's table, as this frontend has followed it
     bool m_noRawForward = false;
-    // [legendia] A model group's material known by its register list (gs_frontend.cpp "Materials").
+    // [legendia] A model group's material known by its register list (gs_frontend_model.cpp "Materials").
     struct ModelMaterials;
     std::shared_ptr<ModelMaterials> m_mat;
     std::vector<GSModelMaterialOp> *m_matLearn = nullptr; // the calls of the group being learned
